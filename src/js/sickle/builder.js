@@ -5,12 +5,14 @@
  * ({ chainId, address, abi, functionName, args, value }), from on-chain reads only.
  * Ported from vfat-api core NftFarmStrategyV5 (simpleExit / exit / simpleHarvest).
  *
- * Covers the Uniswap V3 family: an unstaked NFT held by the Sickle, where the farm is the NFT
- * manager itself (UniswapV3Connector, poolIndex 0). Swaps are routed by an aggregator through
- * our proxy (swap.js), as the quote API's FarmRouteWorkflows plan them.
+ * Covers NFTs held (unstaked) by the Sickle, where the farm is the NFT manager itself
+ * (UniswapV3Connector, poolIndex 0). The NFT managers that behave alike form a family (positions()
+ * layout, pool state getters, add-liquidity extraData); PROFILES lists the managers per chain.
+ * Swaps are routed by an aggregator through our proxy (swap.js), as the quote API's
+ * FarmRouteWorkflows plan them.
  */
 
-import { createPublicClient, custom, encodeFunctionData, zeroAddress } from 'viem'
+import { createPublicClient, custom, encodeAbiParameters, encodeFunctionData, zeroAddress } from 'viem'
 import { NFT_FARM_STRATEGY_ABI, NFT_SETTINGS_REGISTRY_ABI } from './nft-farm-strategy-abi.js'
 import { getSickleChain } from './chains.js'
 import { NATIVE_TOKEN, DEFAULT_SLIPPAGE_BPS, canSwapLocally, quoteSwap, swapParams } from './swap.js'
@@ -51,20 +53,132 @@ const Q192 = 1n << 192n
 const SWAP_INPUT_RETRY_SCALES_BPS = [9700, 9500, 9000]
 const ONE_TICK_SWAP_INPUT_SCALE_BPS = 9000
 
+// Word indexes of positions(), which is decoded as raw 32-byte words (as sickle_positions.js does).
+// `key` is the pool's fee (Uniswap V3) or tick spacing (Slipstream); Algebra positions have none.
+const V3_LAYOUT = { words: 12, token0: 2, token1: 3, key: 4, tickLower: 5, tickUpper: 6, liquidity: 7, owed0: 10, owed1: 11 }
+const ALGEBRA_V1_LAYOUT = { words: 11, token0: 2, token1: 3, tickLower: 4, tickUpper: 5, liquidity: 6, owed0: 9, owed1: 10 }
+const ALGEBRA_INTEGRAL_LAYOUT = { ...V3_LAYOUT, key: undefined, deployer: 4 }
+
 /**
- * NFT managers whose Sickle-held positions use the Uniswap V3 farm connector, per chain.
- * Only list a manager after comparing the builder's output with quote.vfat.io for it.
+ * What differs between the NFT managers whose held positions the Uniswap V3 farm connector handles.
+ *  layout      - where positions() holds the fields
+ *  keyType     - 'fee' (uint24) or 'tickSpacing' (int24) when the layout has a key
+ *  poolState   - the pool getter for price and tick: Uniswap's slot0, or Algebra's globalState
+ *  feeSource   - where the pool fee (pips) comes from: the position key, the pool's fee(), or globalState's fee
+ *  addExtraData - the add-liquidity extraData (the poolConnector's liquidityAddExtraData)
+ * The claim extraData is '0x' unless a profile sets `claimExtraData`.
  */
-const UNIV3_NFT_MANAGERS = {
-  42161: ['0xc36442b4a4522e871399cd717abdd847ab11fe88'], // Uniswap V3
+const FAMILIES = {
+  univ3: {
+    layout: V3_LAYOUT, keyType: 'fee', poolState: 'slot0', feeSource: 'key',
+    addExtraData: () => '0x',
+  },
+  slipstream: {
+    layout: V3_LAYOUT, keyType: 'tickSpacing', poolState: 'slot0', feeSource: 'poolFee',
+    addExtraData: ctx => encodeAbiParameters([{ type: 'int24' }], [ctx.key]),
+  },
+  algebraV1: {
+    layout: ALGEBRA_V1_LAYOUT, poolState: 'globalState', feeSource: 'globalState',
+    addExtraData: () => '0x',
+  },
+  algebraIntegral: {
+    layout: ALGEBRA_INTEGRAL_LAYOUT, poolState: 'globalState', feeSource: 'globalState',
+    addExtraData: ctx => encodeAbiParameters([{ type: 'address' }], [ctx.deployer]),
+  },
 }
 
 /**
- * Uniswap QuoterV2 per chain: it prices a swap against the position's pool, so a zap-in into a thin pool can
- * account for the price its own swap moves.
+ * NFT managers whose Sickle-held positions can be built locally, per chain (lowercase address).
+ *  family   - key of FAMILIES
+ *  verified - the output matched quote.vfat.io for live NFTs; only verified profiles are used (see setAllowUnverifiedProfiles)
+ *  quoter   - Uniswap QuoterV2: it prices a swap against the position's pool, so a zap-in into a thin pool can
+ *             account for the price its own swap moves. Without one, the zap-in is sized from the aggregator's quote only.
  */
-const UNIV3_QUOTERS = {
-  42161: '0x61ffe014ba17989e743c5f6cb21bf9697530b21e',
+const univ3 = { family: 'univ3', verified: false }
+const slipstream = { family: 'slipstream', verified: false }
+const algebraV1 = { family: 'algebraV1', verified: false }
+
+const PROFILES = {
+  1: {
+    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': univ3, // Pancake
+    '0xc36442b4a4522e871399cd717abdd847ab11fe88': univ3, // Uniswap
+    '0x290a0376177a172911baba25f6c15e1748f4ae47': univ3, // 9mm
+    '0x2214a42d8e2a1d20635c2cb0664422c528b6a432': univ3, // Sushi
+  },
+  10: {
+    '0xc36442b4a4522e871399cd717abdd847ab11fe88': univ3, // Uniswap
+    '0xbb5dfe1380333cee4c2eebd7202c80de2256adf4': slipstream, // Velodrome
+    '0x416b433906b1b72fa758e166e239c43d68dc6f29': slipstream, // Velodrome
+    '0xf7f8ccce99ca2896ec75d3a399d152db96808399': slipstream, // Velodrome
+  },
+  56: {
+    '0x7b8a01b39d58278b5de7e48c8449c9f4f5170613': univ3, // Uniswap
+    '0xf8c30c3c362941c23025f2ea30b066a73c982f63': slipstream, // Topaz
+  },
+  137: {
+    '0x8ef88e4c7cfbbac1c163f7eddd4b578792201de6': algebraV1, // QuickSwap
+    '0xc36442b4a4522e871399cd717abdd847ab11fe88': univ3, // Uniswap
+  },
+  143: {
+    '0x7197e214c0b767cfb76fb734ab638e2c192f4e53': univ3, // Uniswap
+    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': univ3, // Pancake
+  },
+  146: {
+    '0x77dcc9b09c6ae94cdc726540735682a38e18d690': univ3, // Wagmi
+    '0x61ff993976682601a819a231837dd865382d8e9c': univ3, // 9mm
+    '0x743e03cceb4af2efa3cc76838f6e8b50b63f184c': univ3, // Uniswap
+  },
+  999: {
+    '0x6eda206207c09e5428f281761ddc0d300851fbc8': univ3, // Hyperswap
+    '0x934c4f47b2d3ffca0156a45deb3a436202af1efa': univ3, // Hybra
+    '0xead19ae861c29bbb2101e834922b2feee69b9091': univ3, // ProjectX
+    '0xf56b42c7a9809fcfcfbf734a21b6e3f6b32f8077': univ3, // Hypertrade
+    '0xcc9e3991360229fd13694022b9456d371f1a2568': slipstream, // Hybra new
+  },
+  8453: {
+    '0x827922686190790b37229fd06084350e74485b72': slipstream, // Aerodrome
+    '0xc741beb2156827704a1466575cca1cbf726a1178': slipstream, // Aerodrome
+    '0xe1f8cd9ac4e4a65f54f38a5cdafca44f6dd68b53': slipstream, // Aerodrome new
+    '0xde151d5c92bfaa288db4b67c21cd55d5826bcc93': univ3, // BaseSwap
+    '0x80c7dd17b01855a6d2347444a0fcc36136a314de': univ3, // Sushi
+    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': univ3, // Pancake
+    '0x03a520b32c04bf3beef7beb72e919cf822ed34f1': univ3, // Uniswap
+    '0x1409a523f5be27989af9321cc0ec1d441aca6d9b': univ3, // 9mm
+    '0x9475d90bcaffdad562c2146fc88cbe39d3aad094': univ3, // Omni
+  },
+  9745: {
+    '0x743e03cceb4af2efa3cc76838f6e8b50b63f184c': univ3, // Uniswap
+  },
+  42161: {
+    '0xc36442b4a4522e871399cd717abdd847ab11fe88': { family: 'univ3', verified: true, quoter: '0x61ffe014ba17989e743c5f6cb21bf9697530b21e' }, // Uniswap
+    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': univ3, // Pancake
+    '0xf0cbce1942a68beb3d1b73f0dd86c8dcc363ef49': univ3, // Sushi
+    '0x00c7f3082833e796a5b3e4bd59f6642ff44dcd15': algebraV1, // Camelot
+  },
+  43114: {
+    '0x655c406ebfa14ee2006250925e54ec43ad184f8b': univ3, // Uniswap
+    '0xf40937279f38d0c1f97afa5919f1cb3cb7f06a7f': univ3, // Pangolin
+  },
+  59144: {
+    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': univ3, // Pancake
+    '0x4615c383f85d0a2bbed973d83ccecf5cb7121463': univ3, // Uniswap
+  },
+}
+
+// Off by default: the comparison harness turns it on to exercise profiles that are not verified yet.
+let allowUnverifiedProfiles = false
+
+/**
+ * Let canBuildLocally accept profiles that are not verified yet. For the quote API comparison harness only.
+ * @param {boolean} allow
+ */
+export function setAllowUnverifiedProfiles(allow) {
+  allowUnverifiedProfiles = !!allow
+}
+
+function getProfile(chainId, nftManager) {
+  const profile = PROFILES[Number(chainId)]?.[nftManager?.toLowerCase()]
+  return profile && (profile.verified || allowUnverifiedProfiles) ? profile : null
 }
 
 const QUOTER_ABI = [{
@@ -90,26 +204,16 @@ const QUOTER_ABI = [{
   ],
 }]
 
-const NFT_MANAGER_ABI = [{
+// positions() as raw words: the layouts differ per family (see FAMILIES).
+const positionsAbi = words => [{
   name: 'positions',
   type: 'function',
   stateMutability: 'view',
   inputs: [{ name: 'tokenId', type: 'uint256' }],
-  outputs: [
-    { name: 'nonce', type: 'uint96' },
-    { name: 'operator', type: 'address' },
-    { name: 'token0', type: 'address' },
-    { name: 'token1', type: 'address' },
-    { name: 'fee', type: 'uint24' },
-    { name: 'tickLower', type: 'int24' },
-    { name: 'tickUpper', type: 'int24' },
-    { name: 'liquidity', type: 'uint128' },
-    { name: 'feeGrowthInside0LastX128', type: 'uint256' },
-    { name: 'feeGrowthInside1LastX128', type: 'uint256' },
-    { name: 'tokensOwed0', type: 'uint128' },
-    { name: 'tokensOwed1', type: 'uint128' },
-  ],
-}, {
+  outputs: Array.from({ length: words }, (_, i) => ({ name: `w${i}`, type: 'uint256' })),
+}]
+
+const NFT_MANAGER_ABI = [{
   name: 'ownerOf',
   type: 'function',
   stateMutability: 'view',
@@ -132,12 +236,19 @@ const NFT_MANAGER_ABI = [{
   outputs: [{ name: 'amount0', type: 'uint256' }, { name: 'amount1', type: 'uint256' }],
 }]
 
-const UNIV3_POOL_ABI = [{
+// Only the leading outputs are declared: slot0 / globalState have more, and a different count per fork.
+const POOL_ABI = [{
   name: 'tickSpacing',
   type: 'function',
   stateMutability: 'view',
   inputs: [],
   outputs: [{ name: '', type: 'int24' }],
+}, {
+  name: 'fee',
+  type: 'function',
+  stateMutability: 'view',
+  inputs: [],
+  outputs: [{ name: '', type: 'uint24' }],
 }, {
   name: 'slot0',
   type: 'function',
@@ -146,11 +257,16 @@ const UNIV3_POOL_ABI = [{
   outputs: [
     { name: 'sqrtPriceX96', type: 'uint160' },
     { name: 'tick', type: 'int24' },
-    { name: 'observationIndex', type: 'uint16' },
-    { name: 'observationCardinality', type: 'uint16' },
-    { name: 'observationCardinalityNext', type: 'uint16' },
-    { name: 'feeProtocol', type: 'uint8' },
-    { name: 'unlocked', type: 'bool' },
+  ],
+}, {
+  name: 'globalState',
+  type: 'function',
+  stateMutability: 'view',
+  inputs: [],
+  outputs: [
+    { name: 'price', type: 'uint160' },
+    { name: 'tick', type: 'int24' },
+    { name: 'fee', type: 'uint256' },
   ],
 }]
 
@@ -169,8 +285,7 @@ const SICKLE_APPROVED_ABI = [{
  * @returns {boolean}
  */
 export function canBuildLocally(chainId, poolData) {
-  const manager = poolData?.nftManagerAddress?.toLowerCase()
-  if (!getSickleChain(chainId) || !(UNIV3_NFT_MANAGERS[chainId] || []).includes(manager)) return false
+  if (!getSickleChain(chainId) || !getProfile(chainId, poolData?.nftManagerAddress)) return false
   // Unstaked NFTs: pages pass the pool as the staking address. Gauges and MasterChefs are other families.
   return poolData.stakingAddress?.toLowerCase() === poolData.poolAddress?.toLowerCase()
     && (poolData.pid === undefined || poolData.pid === null)
@@ -275,9 +390,9 @@ export async function buildExitToToken({ chainId, poolData, nftId, provider, tok
 
   const out = tokenOut.toLowerCase()
   const fees = await uncollectedFees(ctx)
-  const [harvestParams, sqrtPriceX96] = await Promise.all([
+  const [harvestParams, { sqrtPriceX96 }] = await Promise.all([
     planHarvest(ctx, fees, out, slippageBps),
-    ctx.client.readContract({ address: ctx.pool, abi: UNIV3_POOL_ABI, functionName: 'slot0' }).then(s => s[0]),
+    poolPrice(ctx),
   ])
 
   const build = async swapInputScaleBps => {
@@ -315,7 +430,7 @@ export async function buildCompound({ chainId, poolData, nftId, provider, slippa
   const state = await poolState(ctx)
   const zap = await planZapIn(ctx, state, inputs, ctx.tickLower, ctx.tickUpper, slippageBps, addSlippagePct)
 
-  const params = { harvest: simpleHarvest(ctx), zap: zapInParams(ctx, zap, ctx.tokenId, ctx.tickLower, ctx.tickUpper) }
+  const params = { harvest: simpleHarvest(ctx), zap: zapInParams(ctx, state, zap, ctx.tokenId, ctx.tickLower, ctx.tickUpper) }
   // The Uniswap V3 farm compounds in place (the position stays where it is); every pool token is swept.
   return callData(ctx, 'compound', [nftPosition(ctx), params, true, transferable(ctx, ctx.tokens)])
 }
@@ -344,7 +459,7 @@ export async function buildRebalance({ chainId, poolData, nftId, provider, minPr
   const base = positionAmounts(state.sqrtPriceX96, ctx.tickLower, ctx.tickUpper, ctx.liquidity)
   const inRange = base[0] !== 0n && base[1] !== 0n
   const amounts = base.map(amount => inRange ? amount * WITHDRAW_MARGIN_PER_MILLE / 1000n : amount)
-  const rebalanceFee = rebalanceFeeBp(ctx.fee)
+  const rebalanceFee = rebalanceFeeBp(state.fee)
   const withdrawOut = amounts.map(amount => amount - amount * rebalanceFee / 10000n)
   const withdraw = {
     zap: {
@@ -370,7 +485,7 @@ export async function buildRebalance({ chainId, poolData, nftId, provider, minPr
 
   const build = async swapInputScaleBps => {
     const zap = await planZapIn(ctx, state, withdrawOut, target.tickLower, target.tickUpper, slippageBps, addSlippagePct, swapInputScaleBps)
-    const increase = { tokensIn: [], amountsIn: [], zap: zapInParams(ctx, zap, 0n, target.tickLower, target.tickUpper), extraData: '0x' }
+    const increase = { tokensIn: [], amountsIn: [], zap: zapInParams(ctx, state, zap, 0n, target.tickLower, target.tickUpper), extraData: '0x' }
     const data = !settings.useMove
       ? callData(ctx, 'rebalance', [{ ...common, increase }, sweepTokens])
       : callData(ctx, 'move', [{ ...common, deposit: { farm: nftPosition(ctx).farm, nft: ctx.nftManager, increase } }, settings.nftSettings, sweepTokens])
@@ -469,13 +584,22 @@ async function planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleB
   }
 }
 
-// Pool price and tick spacing, the inputs of every range computation.
+// The pool's price and tick, and its fee in pips (the position's key, the pool's fee() or the Algebra pool's current fee).
+async function poolPrice(ctx) {
+  const read = functionName => ctx.client.readContract({ address: ctx.pool, abi: POOL_ABI, functionName })
+  const { poolState, feeSource } = ctx.family
+  const [state, poolFee] = await Promise.all([read(poolState), feeSource === 'poolFee' ? read('fee') : null])
+  const fee = feeSource === 'key' ? ctx.key : feeSource === 'poolFee' ? poolFee : state[2]
+  return { sqrtPriceX96: state[0], tick: state[1], fee: Number(fee) }
+}
+
+// Pool price, fee and tick spacing, the inputs of every range computation.
 async function poolState(ctx) {
-  const [slot0, tickSpacing] = await Promise.all([
-    ctx.client.readContract({ address: ctx.pool, abi: UNIV3_POOL_ABI, functionName: 'slot0' }),
-    ctx.client.readContract({ address: ctx.pool, abi: UNIV3_POOL_ABI, functionName: 'tickSpacing' }),
+  const [price, tickSpacing] = await Promise.all([
+    poolPrice(ctx),
+    ctx.client.readContract({ address: ctx.pool, abi: POOL_ABI, functionName: 'tickSpacing' }),
   ])
-  return { sqrtPriceX96: slot0[0], tick: slot0[1], tickSpacing: Number(tickSpacing) }
+  return { ...price, tickSpacing: Number(tickSpacing) }
 }
 
 // The range the quote API mints on a rebalance (FarmStrategy.newNftPositionInfo): the margins in percent
@@ -595,20 +719,20 @@ const DEFAULT_NFT_SETTINGS = {
 }
 
 // NftZapIn: the zap-in's swaps, then a mint/increase at the Sickle's balances (amountDesired 0 = all of it).
-function zapInParams(ctx, zap, tokenId, tickLower, tickUpper) {
+function zapInParams(ctx, state, zap, tokenId, tickLower, tickUpper) {
   return {
     swaps: zap.routes.map(swapParams),
     addLiquidityParams: {
       nft: ctx.nftManager,
       tokenId,
-      pool: { token0: ctx.tokens[0], token1: ctx.tokens[1], fee: ctx.fee },
+      pool: { token0: ctx.tokens[0], token1: ctx.tokens[1], fee: state.fee },
       tickLower,
       tickUpper,
       amount0Desired: 0n,
       amount1Desired: 0n,
       amount0Min: zap.minAmounts[0],
       amount1Min: zap.minAmounts[1],
-      extraData: '0x',
+      extraData: ctx.family.addExtraData(ctx),
     },
   }
 }
@@ -698,7 +822,7 @@ async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, 
 // pool (QuoterV2 prices that). Returns the quoted route, or null when the swap barely moves the pool (or it
 // can't be priced), so the plain rate-based sizing applies.
 async function quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amount, quote }) {
-  const quoter = UNIV3_QUOTERS[ctx.chainId]
+  const quoter = ctx.profile.quoter
   if (!quoter) return null
   const sc = state.sqrtPriceX96
   const tokenIn = ctx.tokens[sellIndex]
@@ -709,7 +833,7 @@ async function quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amou
         address: quoter,
         abi: QUOTER_ABI,
         functionName: 'quoteExactInputSingle',
-        args: [{ tokenIn, tokenOut: ctx.tokens[1 - sellIndex], amountIn: volume, fee: ctx.fee, sqrtPriceLimitX96: 0n }],
+        args: [{ tokenIn, tokenOut: ctx.tokens[1 - sellIndex], amountIn: volume, fee: state.fee, sqrtPriceLimitX96: 0n }],
       })
       return { out: result[0], sqrtAfter: result[1] }
     } catch (e) {
@@ -806,17 +930,25 @@ async function loadPosition(chainId, poolData, nftId, provider) {
   if (!canBuildLocally(chainId, poolData)) throw new Error('Local Sickle builder does not support this pool')
   const chain = getSickleChain(chainId)
   const nftManager = poolData.nftManagerAddress.toLowerCase()
+  const profile = getProfile(chainId, nftManager)
+  const family = FAMILIES[profile.family]
+  const { layout } = family
   const tokenId = BigInt(nftId)
 
   const client = createPublicClient({ transport: custom(provider) })
-  const position = await client.readContract({ address: nftManager, abi: NFT_MANAGER_ABI, functionName: 'positions', args: [tokenId] })
-  const [, , token0, token1, fee, tickLower, tickUpper, liquidity, , , tokensOwed0, tokensOwed1] = position
+  const words = await client.readContract({ address: nftManager, abi: positionsAbi(layout.words), functionName: 'positions', args: [tokenId] })
+  const address = word => `0x${(word & ((1n << 160n) - 1n)).toString(16).padStart(40, '0')}`
+  const int24 = word => Number(BigInt.asIntN(24, word))
 
   return {
-    chainId: Number(chainId), chain, client, nftManager, tokenId, fee, liquidity, tickLower, tickUpper,
+    chainId: Number(chainId), chain, client, nftManager, tokenId, profile, family,
+    // The pool's fee (Uniswap V3) or tick spacing (Slipstream) the position is keyed by.
+    key: layout.key === undefined ? undefined : family.keyType === 'fee' ? Number(words[layout.key]) : int24(words[layout.key]),
+    deployer: layout.deployer === undefined ? undefined : address(words[layout.deployer]),
+    liquidity: words[layout.liquidity], tickLower: int24(words[layout.tickLower]), tickUpper: int24(words[layout.tickUpper]),
     pool: poolData.poolAddress.toLowerCase(),
-    tokensOwed: [tokensOwed0, tokensOwed1],
-    tokens: [token0.toLowerCase(), token1.toLowerCase()],
+    tokensOwed: [words[layout.owed0], words[layout.owed1]],
+    tokens: [address(words[layout.token0]), address(words[layout.token1])],
   }
 }
 
@@ -851,7 +983,7 @@ function nftPosition(ctx) {
 
 // Fees are claimed for both pool tokens; non-transferrable ones are dropped, as the quote API does.
 function simpleHarvest(ctx) {
-  return { rewardTokens: transferable(ctx, ctx.tokens), amount0Max: MAX_UINT128, amount1Max: MAX_UINT128, extraData: '0x' }
+  return { rewardTokens: transferable(ctx, ctx.tokens), amount0Max: MAX_UINT128, amount1Max: MAX_UINT128, extraData: ctx.profile.claimExtraData?.(ctx) ?? '0x' }
 }
 
 function transferable(ctx, tokens) {
