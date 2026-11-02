@@ -124,18 +124,18 @@ const PROFILES = {
     '0x2214a42d8e2a1d20635c2cb0664422c528b6a432': univ3, // Sushi
   },
   10: {
-    '0xc36442b4a4522e871399cd717abdd847ab11fe88': univ3, // Uniswap
+    '0xc36442b4a4522e871399cd717abdd847ab11fe88': { ...univ3, verified: true }, // Uniswap
     '0xbb5dfe1380333cee4c2eebd7202c80de2256adf4': slipstream, // Velodrome
     '0x416b433906b1b72fa758e166e239c43d68dc6f29': slipstream, // Velodrome
     '0xf7f8ccce99ca2896ec75d3a399d152db96808399': slipstream, // Velodrome
   },
   56: {
-    '0x7b8a01b39d58278b5de7e48c8449c9f4f5170613': univ3, // Uniswap
+    '0x7b8a01b39d58278b5de7e48c8449c9f4f5170613': { ...univ3, verified: true }, // Uniswap
     '0xf8c30c3c362941c23025f2ea30b066a73c982f63': slipstream, // Topaz
   },
   137: {
-    '0x8ef88e4c7cfbbac1c163f7eddd4b578792201de6': algebraV1, // QuickSwap
-    '0xc36442b4a4522e871399cd717abdd847ab11fe88': univ3, // Uniswap
+    '0x8ef88e4c7cfbbac1c163f7eddd4b578792201de6': { ...algebraV1, verified: true }, // QuickSwap
+    '0xc36442b4a4522e871399cd717abdd847ab11fe88': { ...univ3, verified: true }, // Uniswap
   },
   143: {
     '0x7197e214c0b767cfb76fb734ab638e2c192f4e53': univ3, // Uniswap
@@ -145,7 +145,7 @@ const PROFILES = {
     '0x77dcc9b09c6ae94cdc726540735682a38e18d690': univ3, // Wagmi
     '0x61ff993976682601a819a231837dd865382d8e9c': univ3, // 9mm
     '0x743e03cceb4af2efa3cc76838f6e8b50b63f184c': univ3, // Uniswap
-    '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406': ramsesV3, // Shadow
+    '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406': { ...ramsesV3, verified: true }, // Shadow
   },
   999: {
     '0x6eda206207c09e5428f281761ddc0d300851fbc8': univ3, // Hyperswap
@@ -155,9 +155,9 @@ const PROFILES = {
     '0xcc9e3991360229fd13694022b9456d371f1a2568': slipstream, // Hybra new
   },
   8453: {
-    '0x827922686190790b37229fd06084350e74485b72': slipstream, // Aerodrome
+    '0x827922686190790b37229fd06084350e74485b72': { ...slipstream, verified: true }, // Aerodrome
     '0xc741beb2156827704a1466575cca1cbf726a1178': slipstream, // Aerodrome
-    '0xe1f8cd9ac4e4a65f54f38a5cdafca44f6dd68b53': slipstream, // Aerodrome new
+    '0xe1f8cd9ac4e4a65f54f38a5cdafca44f6dd68b53': { ...slipstream, verified: true }, // Aerodrome new
     '0xde151d5c92bfaa288db4b67c21cd55d5826bcc93': univ3, // BaseSwap
     '0x80c7dd17b01855a6d2347444a0fcc36136a314de': univ3, // Sushi
     '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': univ3, // Pancake
@@ -170,9 +170,9 @@ const PROFILES = {
   },
   42161: {
     '0xc36442b4a4522e871399cd717abdd847ab11fe88': { family: 'univ3', verified: true, inPlaceUpdate: true, quoter: '0x61ffe014ba17989e743c5f6cb21bf9697530b21e' }, // Uniswap
-    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': univ3, // Pancake
-    '0xf0cbce1942a68beb3d1b73f0dd86c8dcc363ef49': univ3, // Sushi
-    '0x00c7f3082833e796a5b3e4bd59f6642ff44dcd15': algebraV1, // Camelot
+    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': { ...univ3, verified: true }, // Pancake
+    '0xf0cbce1942a68beb3d1b73f0dd86c8dcc363ef49': { ...univ3, verified: true }, // Sushi
+    '0x00c7f3082833e796a5b3e4bd59f6642ff44dcd15': { ...algebraV1, verified: true }, // Camelot
   },
   43114: {
     '0x655c406ebfa14ee2006250925e54ec43ad184f8b': univ3, // Uniswap
