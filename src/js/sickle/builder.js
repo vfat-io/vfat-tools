@@ -61,6 +61,8 @@ const ONE_TICK_SWAP_INPUT_SCALE_BPS = 9000
 // `key` is the pool's fee (Uniswap V3) or tick spacing (Slipstream); Algebra positions have none.
 const V3_LAYOUT = { words: 12, token0: 2, token1: 3, key: 4, tickLower: 5, tickUpper: 6, liquidity: 7, owed0: 10, owed1: 11 }
 const ALGEBRA_V1_LAYOUT = { words: 11, token0: 2, token1: 3, tickLower: 4, tickUpper: 5, liquidity: 6, owed0: 9, owed1: 10 }
+// Ramses V3 / Shadow: positions() has no nonce/operator words; the tick spacing is the key.
+const RAMSES_V3_LAYOUT = { words: 10, token0: 0, token1: 1, key: 2, tickLower: 3, tickUpper: 4, liquidity: 5, owed0: 8, owed1: 9 }
 const ALGEBRA_INTEGRAL_LAYOUT = { ...V3_LAYOUT, key: undefined, deployer: 4 }
 
 /**
@@ -69,7 +71,8 @@ const ALGEBRA_INTEGRAL_LAYOUT = { ...V3_LAYOUT, key: undefined, deployer: 4 }
  *  keyType     - 'fee' (uint24) or 'tickSpacing' (int24) when the layout has a key
  *  poolState   - the pool getter for price and tick: Uniswap's slot0, or Algebra's globalState
  *  feeSource   - where the pool fee (pips) comes from: the position key, the factory's tickSpacingToFee for the position's
- *                tick spacing (the fee tier the quote API's farm DB holds; the pool's own fee() is the dynamic fee), or globalState's fee
+ *                tick spacing (the fee tier the quote API's farm DB holds; the pool's own fee() is the dynamic fee; the getter is
+ *                tickSpacingToFee, or the family's tierFeeGetter), or globalState's fee
  *  addExtraData - the add-liquidity extraData (the poolConnector's liquidityAddExtraData)
  * The claim extraData is '0x' unless a profile sets `claimExtraData`.
  */
@@ -80,6 +83,10 @@ const FAMILIES = {
   },
   slipstream: {
     layout: V3_LAYOUT, keyType: 'tickSpacing', poolState: 'slot0', feeSource: 'tickSpacingFee',
+    addExtraData: ctx => encodeAbiParameters([{ type: 'int24' }], [ctx.key]),
+  },
+  ramsesV3: {
+    layout: RAMSES_V3_LAYOUT, keyType: 'tickSpacing', poolState: 'slot0', feeSource: 'tickSpacingFee', tierFeeGetter: 'tickSpacingInitialFee',
     addExtraData: ctx => encodeAbiParameters([{ type: 'int24' }], [ctx.key]),
   },
   algebraV1: {
@@ -106,6 +113,7 @@ const FAMILIES = {
  */
 const univ3 = { family: 'univ3', verified: false, inPlaceUpdate: true }
 const slipstream = { family: 'slipstream', verified: false, inPlaceUpdate: true }
+const ramsesV3 = { family: 'ramsesV3', verified: false, inPlaceUpdate: true }
 const algebraV1 = { family: 'algebraV1', verified: false, inPlaceUpdate: false }
 
 const PROFILES = {
@@ -137,6 +145,7 @@ const PROFILES = {
     '0x77dcc9b09c6ae94cdc726540735682a38e18d690': univ3, // Wagmi
     '0x61ff993976682601a819a231837dd865382d8e9c': univ3, // 9mm
     '0x743e03cceb4af2efa3cc76838f6e8b50b63f184c': univ3, // Uniswap
+    '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406': ramsesV3, // Shadow
   },
   999: {
     '0x6eda206207c09e5428f281761ddc0d300851fbc8': univ3, // Hyperswap
@@ -286,13 +295,13 @@ const POOL_ABI = [{
   ],
 }]
 
-const SLIPSTREAM_FACTORY_ABI = [{
-  name: 'tickSpacingToFee',
+const SLIPSTREAM_FACTORY_ABI = ['tickSpacingToFee', 'tickSpacingInitialFee'].map(name => ({
+  name,
   type: 'function',
   stateMutability: 'view',
   inputs: [{ name: 'tickSpacing', type: 'int24' }],
   outputs: [{ name: '', type: 'uint24' }],
-}]
+}))
 
 const SICKLE_APPROVED_ABI = [{
   name: 'approved',
@@ -419,8 +428,8 @@ export async function buildExitToToken({ chainId, poolData, nftId, provider, tok
     poolPrice(ctx),
   ])
 
-  const build = async swapInputScaleBps => {
-    const withdraw = await planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleBps)
+  const build = async (swapInputScaleBps, avoidPool = false) => {
+    const withdraw = await planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleBps, avoidPool)
     const sweepTokens = transferable(ctx, [...withdraw.outTokens, ...ctx.tokens, ...fees.flatMap((f, i) => f > 0n ? [ctx.tokens[i]] : [])])
       .filter((t, _, all) => !(all.includes(NATIVE_TOKEN) && t === ctx.chain.wrappedNative))
     return { withdraw, data: callData(ctx, 'exit', [nftPosition(ctx), harvestParams, withdraw.params, sweepTokens]) }
@@ -434,6 +443,19 @@ export async function buildExitToToken({ chainId, poolData, nftId, provider, tok
   for (const scale of SWAP_INPUT_RETRY_SCALES_BPS) {
     console.log(`Exit simulation failed; retrying with swap inputs at ${scale / 100}%`)
     const candidate = await build(scale)
+    if (await succeeds(ctx, account, candidate.data)) return candidate.data
+  }
+
+  // The swaps run after the withdrawal: a route through this position's own pool breaks when the NFT was most of its liquidity.
+  for (const scale of [undefined, ...SWAP_INPUT_RETRY_SCALES_BPS]) {
+    console.log(`Exit simulation failed; retrying without the position's pool${scale ? ` at ${scale / 100}%` : ''}`)
+    let candidate
+    try {
+      candidate = await build(scale, true)
+    } catch (e) {
+      console.warn('No route around the position\'s pool:', e.message)
+      break
+    }
     if (await succeeds(ctx, account, candidate.data)) return candidate.data
   }
   throw new Error('Exit simulation failed at every swap size; not sending.')
@@ -579,7 +601,7 @@ async function planHarvest(ctx, fees, out, slippageBps) {
 
 // NftWithdraw removing all liquidity and swapping both tokens to `out`. Ported from the quote API's
 // planLiquidityRemoval / planOptimalWithdraw / buildWithdrawRoute.
-async function planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleBps) {
+async function planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleBps, avoidPool = false) {
   const sickle = await holder(ctx)
   const wrappedOut = wrapped(ctx, out)
   const base = positionAmounts(sqrtPriceX96, ctx.tickLower, ctx.tickUpper, ctx.liquidity)
@@ -592,7 +614,7 @@ async function planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleB
   const routes = (await Promise.all(ctx.tokens.map((token, i) =>
     sameToken(ctx, token, wrappedOut) || amounts[i] <= 0n
       ? null
-      : quoteSwap({ chainId: ctx.chainId, tokenIn: token, tokenOut: wrappedOut, amountIn: amounts[i], sender: sickle, slippageBps }),
+      : quoteSwap({ chainId: ctx.chainId, tokenIn: token, tokenOut: wrappedOut, amountIn: amounts[i], sender: sickle, slippageBps, excludedPools: avoidPool ? [ctx.pool] : [] }),
   ))).filter(Boolean)
 
   // What the withdrawal leaves: `out`, plus each pool token's unswapped remainder.
@@ -635,10 +657,10 @@ async function poolPrice(ctx) {
   return { sqrtPriceX96: state[0], tick: state[1], fee: Number(fee) }
 }
 
-// A Slipstream pool's fee tier: the factory's fee for the position's tick spacing (500 / 3000 ...), not the pool's dynamic fee().
+// A Slipstream / Ramses pool's fee tier: the factory's fee for the position's tick spacing (500 / 3000 ...), not the pool's dynamic fee().
 async function slipstreamFee(ctx, read) {
   const factory = await read('factory')
-  return ctx.client.readContract({ address: factory, abi: SLIPSTREAM_FACTORY_ABI, functionName: 'tickSpacingToFee', args: [ctx.key] })
+  return ctx.client.readContract({ address: factory, abi: SLIPSTREAM_FACTORY_ABI, functionName: ctx.family.tierFeeGetter || 'tickSpacingToFee', args: [ctx.key] })
 }
 
 // Pool price, fee and tick spacing, the inputs of every range computation.
