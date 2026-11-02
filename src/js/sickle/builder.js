@@ -91,12 +91,17 @@ const FAMILIES = {
  * NFT managers whose Sickle-held positions can be built locally, per chain (lowercase address).
  *  family   - key of FAMILIES
  *  verified - the output matched quote.vfat.io for live NFTs; only verified profiles are used (see setAllowUnverifiedProfiles)
+ *  inPlaceUpdate - compound's third argument: the farm config's inPlaceUpdate for a held NFT (vfat-api
+ *             static/farms; a manager that only has a staked config is read as held: UniswapV3PositionConfig.unstakedConfig,
+ *             which sets it true). Camelot and QuickSwap's configs leave it unset, so the quote API sends false.
+ *  lpFees   - false when the held config's lpFeesShare is 0: the claim then collects nothing (amount0Max/amount1Max 0)
+ *             and no fees are simulated. No profile needs it today (held configs use lpFeesShare >= 0.9).
  *  quoter   - Uniswap QuoterV2: it prices a swap against the position's pool, so a zap-in into a thin pool can
  *             account for the price its own swap moves. Without one, the zap-in is sized from the aggregator's quote only.
  */
-const univ3 = { family: 'univ3', verified: false }
-const slipstream = { family: 'slipstream', verified: false }
-const algebraV1 = { family: 'algebraV1', verified: false }
+const univ3 = { family: 'univ3', verified: false, inPlaceUpdate: true }
+const slipstream = { family: 'slipstream', verified: false, inPlaceUpdate: true }
+const algebraV1 = { family: 'algebraV1', verified: false, inPlaceUpdate: false }
 
 const PROFILES = {
   1: {
@@ -150,7 +155,7 @@ const PROFILES = {
     '0x743e03cceb4af2efa3cc76838f6e8b50b63f184c': univ3, // Uniswap
   },
   42161: {
-    '0xc36442b4a4522e871399cd717abdd847ab11fe88': { family: 'univ3', verified: true, quoter: '0x61ffe014ba17989e743c5f6cb21bf9697530b21e' }, // Uniswap
+    '0xc36442b4a4522e871399cd717abdd847ab11fe88': { family: 'univ3', verified: true, inPlaceUpdate: true, quoter: '0x61ffe014ba17989e743c5f6cb21bf9697530b21e' }, // Uniswap
     '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': univ3, // Pancake
     '0xf0cbce1942a68beb3d1b73f0dd86c8dcc363ef49': univ3, // Sushi
     '0x00c7f3082833e796a5b3e4bd59f6642ff44dcd15': algebraV1, // Camelot
@@ -431,8 +436,8 @@ export async function buildCompound({ chainId, poolData, nftId, provider, slippa
   const zap = await planZapIn(ctx, state, inputs, ctx.tickLower, ctx.tickUpper, slippageBps, addSlippagePct)
 
   const params = { harvest: simpleHarvest(ctx), zap: zapInParams(ctx, state, zap, ctx.tokenId, ctx.tickLower, ctx.tickUpper) }
-  // The Uniswap V3 farm compounds in place (the position stays where it is); every pool token is swept.
-  return callData(ctx, 'compound', [nftPosition(ctx), params, true, transferable(ctx, ctx.tokens)])
+  // Whether the position is compounded in place (it stays where it is) follows the farm config; every pool token is swept.
+  return callData(ctx, 'compound', [nftPosition(ctx), params, ctx.profile.inPlaceUpdate, transferable(ctx, ctx.tokens)])
 }
 
 /**
@@ -961,6 +966,8 @@ async function holder(ctx) {
 // Fees a collect() from the NFT's holder (the Sickle) would return, including fees not yet
 // credited to tokensOwed.
 async function uncollectedFees(ctx) {
+  // A farm that takes no LP fees claims none (the quote API reports 0 and doesn't simulate the collect).
+  if (!lpFees(ctx)) return [0n, 0n]
   try {
     const owner = await holder(ctx)
     const { result } = await ctx.client.simulateContract({
@@ -977,13 +984,18 @@ async function uncollectedFees(ctx) {
   }
 }
 
+// Whether the held position's claim collects the LP fees (lpFeesShare > 0 in the quote API's farm config).
+function lpFees(ctx) {
+  return ctx.profile.lpFees !== false
+}
+
 function nftPosition(ctx) {
   return { farm: { stakingContract: ctx.nftManager, poolIndex: 0n }, nft: ctx.nftManager, tokenId: ctx.tokenId }
 }
 
 // Fees are claimed for both pool tokens; non-transferrable ones are dropped, as the quote API does.
 function simpleHarvest(ctx) {
-  return { rewardTokens: transferable(ctx, ctx.tokens), amount0Max: MAX_UINT128, amount1Max: MAX_UINT128, extraData: ctx.profile.claimExtraData?.(ctx) ?? '0x' }
+  return { rewardTokens: transferable(ctx, ctx.tokens), amount0Max: lpFees(ctx) ? MAX_UINT128 : 0n, amount1Max: lpFees(ctx) ? MAX_UINT128 : 0n, extraData: ctx.profile.claimExtraData?.(ctx) ?? '0x' }
 }
 
 function transferable(ctx, tokens) {
