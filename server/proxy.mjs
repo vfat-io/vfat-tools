@@ -243,7 +243,7 @@ const server = http.createServer(async (req, res) => {
     // Swap route + calldata for one Sickle swap, via KyberSwap (routes, then route/build).
     // The swap runs from the Sickle, so it is both sender and recipient.
     // Example:
-    //   /api/swap-quote?chainid=42161&tokenIn=0x...&tokenOut=0x...&amountIn=1000&sender=0x...&slippageBps=50
+    //   /api/swap-quote?chainid=42161&tokenIn=0x...&tokenOut=0x...&amountIn=1000&sender=0x...&slippageBps=50[&excludedPools=0x..,0x..]
     // Response: { aggregator, router, tokenIn, tokenOut, amountIn, amountOut, minAmountOut,
     //             amountInUsd, amountOutUsd, data, hops: [{ pool, tokenIn, tokenOut, swapAmount }] }
     if (url.pathname === '/api/swap-quote') {
@@ -275,6 +275,13 @@ const server = http.createServer(async (req, res) => {
         return
       }
 
+      // Pools the route must avoid (e.g. the one a rebalance is about to drain): up to 10 pool addresses.
+      const excludedPools = (q.get('excludedPools') || '').split(',').filter(Boolean)
+      if (excludedPools.length > 10 || !excludedPools.every(a => ADDRESS_RE.test(a))) {
+        sendJson(res, 400, { error: 'excludedPools must be up to 10 comma-separated 0x-prefixed 20-byte addresses' })
+        return
+      }
+
       const headers = { accept: 'application/json', 'x-client-id': KYBER_CLIENT_ID }
       // A route can go stale between routes and route/build ("quoted amount is smaller than estimated"),
       // so a failed build re-fetches the routes and builds again, up to 2 extra attempts.
@@ -282,6 +289,7 @@ const server = http.createServer(async (req, res) => {
       routes.searchParams.set('tokenIn', tokenIn)
       routes.searchParams.set('tokenOut', tokenOut)
       routes.searchParams.set('amountIn', amountIn)
+      if (excludedPools.length > 0) routes.searchParams.set('excludedPools', excludedPools.join(','))
       let routeSummary
       let built
       for (let attempt = 0; attempt < 3; attempt++) {

@@ -38,10 +38,10 @@ export function canSwapLocally(chainId) {
 
 /**
  * Quote one swap executed by the Sickle (sender and recipient)
- * @param {Object} params - { chainId, tokenIn, tokenOut, amountIn (bigint), sender, slippageBps }
+ * @param {Object} params - { chainId, tokenIn, tokenOut, amountIn (bigint), sender, slippageBps, excludedPools (pool addresses the route must avoid) }
  * @returns {Promise<Object>} { router, tokenIn, tokenOut, amountIn, amountOut, minAmountOut (bigints), amountInUsd, amountOutUsd, data, hops }
  */
-export async function quoteSwap({ chainId, tokenIn, tokenOut, amountIn, sender, slippageBps = DEFAULT_SLIPPAGE_BPS }) {
+export async function quoteSwap({ chainId, tokenIn, tokenOut, amountIn, sender, slippageBps = DEFAULT_SLIPPAGE_BPS, excludedPools = [] }) {
   if (!canSwapLocally(chainId)) throw new Error(`No whitelisted swap aggregator for chain ${chainId}`)
 
   const query = new URLSearchParams({
@@ -52,6 +52,7 @@ export async function quoteSwap({ chainId, tokenIn, tokenOut, amountIn, sender, 
     sender,
     slippageBps: String(slippageBps),
   })
+  if (excludedPools.length > 0) query.set('excludedPools', excludedPools.join(','))
   const quote = await fetchFromProxy(query)
 
   const route = {
@@ -74,9 +75,28 @@ export async function quoteSwap({ chainId, tokenIn, tokenOut, amountIn, sender, 
   }
   if (route.amountInUsd > 0 && route.amountOutUsd !== null
     && (route.amountInUsd - route.amountOutUsd) / route.amountInUsd * 100 > MAX_PRICE_IMPACT_PCT) {
-    throw new Error(`Swap price impact too high: $${route.amountInUsd} in, $${route.amountOutUsd} out`)
+    // Flagged so a caller can tell a dust swap (aggregators return nonsense for those) from a real one.
+    throw Object.assign(new Error(`Swap price impact too high: $${route.amountInUsd} in, $${route.amountOutUsd} out`), { priceImpactTooHigh: true, amountInUsd: route.amountInUsd })
   }
   return route
+}
+
+/**
+ * USD value of an amount too small for the aggregator to route: quotes 1000x, 1e6x and 1e9x larger amounts
+ * (a quote doesn't need the balance) and scales the value back down.
+ * @param {Object} params - as quoteSwap
+ * @returns {Promise<number|null>} null when no size could be priced
+ */
+export async function dustValueUsd(params) {
+  for (const factor of [1_000n, 1_000_000n, 1_000_000_000n]) {
+    try {
+      const route = await quoteSwap({ ...params, amountIn: params.amountIn * factor })
+      if (route.amountInUsd > 0) return route.amountInUsd / Number(factor)
+    } catch (e) {
+      // Too small still, or priced absurdly (price impact): try the next size.
+    }
+  }
+  return null
 }
 
 /**

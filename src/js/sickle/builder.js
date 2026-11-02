@@ -15,7 +15,7 @@
 import { createPublicClient, custom, encodeAbiParameters, encodeFunctionData, zeroAddress } from 'viem'
 import { NFT_FARM_STRATEGY_ABI, NFT_SETTINGS_REGISTRY_ABI } from './nft-farm-strategy-abi.js'
 import { getSickleChain } from './chains.js'
-import { NATIVE_TOKEN, DEFAULT_SLIPPAGE_BPS, canSwapLocally, quoteSwap, swapParams } from './swap.js'
+import { NATIVE_TOKEN, DEFAULT_SLIPPAGE_BPS, canSwapLocally, quoteSwap, dustValueUsd, swapParams } from './swap.js'
 
 const MAX_UINT128 = (1n << 128n) - 1n
 
@@ -36,6 +36,10 @@ const DEFAULT_ADD_SLIPPAGE_PCT = 10
 
 // A zap-in swap worth less than this share of the inputs (1/10000) is skipped, as long as the add stays two-sided.
 const MIN_ZAP_SWAP_SHARE_BP = 1n
+
+// A zap-in swap the aggregator can't price sanely (price impact over the limit) is skipped when it is worth less than
+// this (USD): the add's dust allowance covers the imbalance. Aggregators return nonsense for such dust.
+const MAX_SKIPPED_ZAP_SWAP_USD = 0.1
 
 // The zap-in sizes its swap from the pool price, then re-sizes it from the quoted rate until it changes less than this.
 const ZAP_SWAP_TOLERANCE_BP = 10n
@@ -64,7 +68,8 @@ const ALGEBRA_INTEGRAL_LAYOUT = { ...V3_LAYOUT, key: undefined, deployer: 4 }
  *  layout      - where positions() holds the fields
  *  keyType     - 'fee' (uint24) or 'tickSpacing' (int24) when the layout has a key
  *  poolState   - the pool getter for price and tick: Uniswap's slot0, or Algebra's globalState
- *  feeSource   - where the pool fee (pips) comes from: the position key, the pool's fee(), or globalState's fee
+ *  feeSource   - where the pool fee (pips) comes from: the position key, the factory's tickSpacingToFee for the position's
+ *                tick spacing (the fee tier the quote API's farm DB holds; the pool's own fee() is the dynamic fee), or globalState's fee
  *  addExtraData - the add-liquidity extraData (the poolConnector's liquidityAddExtraData)
  * The claim extraData is '0x' unless a profile sets `claimExtraData`.
  */
@@ -74,7 +79,7 @@ const FAMILIES = {
     addExtraData: () => '0x',
   },
   slipstream: {
-    layout: V3_LAYOUT, keyType: 'tickSpacing', poolState: 'slot0', feeSource: 'poolFee',
+    layout: V3_LAYOUT, keyType: 'tickSpacing', poolState: 'slot0', feeSource: 'tickSpacingFee',
     addExtraData: ctx => encodeAbiParameters([{ type: 'int24' }], [ctx.key]),
   },
   algebraV1: {
@@ -255,6 +260,12 @@ const POOL_ABI = [{
   inputs: [],
   outputs: [{ name: '', type: 'uint24' }],
 }, {
+  name: 'factory',
+  type: 'function',
+  stateMutability: 'view',
+  inputs: [],
+  outputs: [{ name: '', type: 'address' }],
+}, {
   name: 'slot0',
   type: 'function',
   stateMutability: 'view',
@@ -273,6 +284,14 @@ const POOL_ABI = [{
     { name: 'tick', type: 'int24' },
     { name: 'fee', type: 'uint256' },
   ],
+}]
+
+const SLIPSTREAM_FACTORY_ABI = [{
+  name: 'tickSpacingToFee',
+  type: 'function',
+  stateMutability: 'view',
+  inputs: [{ name: 'tickSpacing', type: 'int24' }],
+  outputs: [{ name: '', type: 'uint24' }],
 }]
 
 const SICKLE_APPROVED_ABI = [{
@@ -488,8 +507,8 @@ export async function buildRebalance({ chainId, poolData, nftId, provider, minPr
   const sweepTokens = transferable(ctx, ctx.tokens)
   const common = { pool: ctx.pool, position: nftPosition(ctx), harvest: harvestParams, withdraw }
 
-  const build = async swapInputScaleBps => {
-    const zap = await planZapIn(ctx, state, withdrawOut, target.tickLower, target.tickUpper, slippageBps, addSlippagePct, swapInputScaleBps)
+  const build = async (swapInputScaleBps, avoidPool = false) => {
+    const zap = await planZapIn(ctx, state, withdrawOut, target.tickLower, target.tickUpper, slippageBps, addSlippagePct, swapInputScaleBps, avoidPool)
     const increase = { tokensIn: [], amountsIn: [], zap: zapInParams(ctx, state, zap, 0n, target.tickLower, target.tickUpper), extraData: '0x' }
     const data = !settings.useMove
       ? callData(ctx, 'rebalance', [{ ...common, increase }, sweepTokens])
@@ -506,6 +525,14 @@ export async function buildRebalance({ chainId, poolData, nftId, provider, minPr
     const candidate = await build(scale)
     if (await succeeds(ctx, account, candidate.data)) return candidate.data
   }
+
+  // The swaps run after the withdrawal, so a route through this position's own pool breaks when the NFT was most of
+  // that pool's liquidity (the quote API prices the zap-in without the liquidity being removed): route around the pool.
+  for (const scale of [undefined, ...SWAP_INPUT_RETRY_SCALES_BPS]) {
+    console.log(`Rebalance simulation failed; retrying without the position's pool${scale ? ` at ${scale / 100}%` : ''}`)
+    const candidate = await build(scale, true)
+    if (await succeeds(ctx, account, candidate.data)) return candidate.data
+  }
   throw new Error('Rebalance simulation failed at every swap size; not sending.')
 }
 
@@ -519,7 +546,17 @@ async function planHarvest(ctx, fees, out, slippageBps) {
 
   const planned = await Promise.all(claims.map(async claim => {
     if (sameToken(ctx, claim.token, wrappedOut) || blocked.includes(claim.token)) return { keep: claim }
-    const route = await quoteSwap({ chainId: ctx.chainId, tokenIn: claim.token, tokenOut: wrappedOut, amountIn: claim.amount, sender: sickle, slippageBps })
+    const request = { chainId: ctx.chainId, tokenIn: claim.token, tokenOut: wrappedOut, amountIn: claim.amount, sender: sickle, slippageBps }
+    let route
+    try {
+      route = await quoteSwap(request)
+    } catch (e) {
+      // Dust has no route; the quote API doesn't try to swap it, it keeps claims worth less than the minimum.
+      if (!/No swap route/.test(e.message)) throw e
+      const usd = await dustValueUsd(request)
+      if (usd !== null && usd < MIN_HARVEST_SWAP_VALUE_USD) return { keep: claim }
+      throw e
+    }
     const tiny = route.amountInUsd > 0 && route.amountInUsd < MIN_HARVEST_SWAP_VALUE_USD
     return tiny ? { keep: claim } : { route }
   }))
@@ -593,9 +630,15 @@ async function planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleB
 async function poolPrice(ctx) {
   const read = functionName => ctx.client.readContract({ address: ctx.pool, abi: POOL_ABI, functionName })
   const { poolState, feeSource } = ctx.family
-  const [state, poolFee] = await Promise.all([read(poolState), feeSource === 'poolFee' ? read('fee') : null])
-  const fee = feeSource === 'key' ? ctx.key : feeSource === 'poolFee' ? poolFee : state[2]
+  const [state, tierFee] = await Promise.all([read(poolState), feeSource === 'tickSpacingFee' ? slipstreamFee(ctx, read) : null])
+  const fee = feeSource === 'key' ? ctx.key : feeSource === 'tickSpacingFee' ? tierFee : state[2]
   return { sqrtPriceX96: state[0], tick: state[1], fee: Number(fee) }
+}
+
+// A Slipstream pool's fee tier: the factory's fee for the position's tick spacing (500 / 3000 ...), not the pool's dynamic fee().
+async function slipstreamFee(ctx, read) {
+  const factory = await read('factory')
+  return ctx.client.readContract({ address: factory, abi: SLIPSTREAM_FACTORY_ABI, functionName: 'tickSpacingToFee', args: [ctx.key] })
 }
 
 // Pool price, fee and tick spacing, the inputs of every range computation.
@@ -674,14 +717,14 @@ function cloneSettings(settings) {
   }
 }
 
-// The position's automation settings. Like the quote API, they only exist while the Sickle has approved an
-// automation strategy (any: older strategy versions are still approved on some Sickles); otherwise the defaults apply.
+// The position's automation settings. Like the quote API (hasCurrentSickleAutomationApproval), they only exist while the
+// Sickle has approved the chain's current automation strategy; a Sickle that approved an older one, or none, gets the defaults.
 async function readNftSettings(ctx) {
-  const { nftSettingsRegistry } = ctx.chain
-  if (!nftSettingsRegistry) return DEFAULT_NFT_SETTINGS
+  const { nftSettingsRegistry, automationStrategy } = ctx.chain
+  if (!nftSettingsRegistry || !automationStrategy) return DEFAULT_NFT_SETTINGS
   const sickle = await holder(ctx)
   const approved = await ctx.client.readContract({ address: sickle, abi: SICKLE_APPROVED_ABI, functionName: 'approved' })
-  if (approved === zeroAddress) return DEFAULT_NFT_SETTINGS
+  if (approved.toLowerCase() !== automationStrategy.toLowerCase()) return DEFAULT_NFT_SETTINGS
 
   return ctx.client.readContract({
     address: nftSettingsRegistry,
@@ -746,7 +789,7 @@ function zapInParams(ctx, state, zap, tokenId, tickLower, tickUpper) {
 // price, and size the add's minimums. The quote API gets this from vfat's own router (/v4/zap-in), which we
 // can't use, so the ratio is solved here (pool-liquidity-math: univ3UnitAmountsRatio / splitAmountByRatio) and the
 // swap is re-sized from the aggregator's real rate. The minimums follow RouterZapInRouteFinalizer.
-async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, addSlippagePct, swapInputScaleBps) {
+async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, addSlippagePct, swapInputScaleBps, avoidPool = false) {
   const sender = await holder(ctx)
   const sa = getSqrtRatioAtTick(tickLower)
   const sb = getSqrtRatioAtTick(tickUpper)
@@ -786,26 +829,34 @@ async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, 
   const total = a0 * sc * sc / Q192 + a1
   const valueOf = x => sellIndex === 0 ? x * sc * sc / Q192 : x
   const isTiny = x => x <= 0n || (other > 0n && valueOf(x) * 10000n < total * MIN_ZAP_SWAP_SHARE_BP)
-  const quote = amountIn => quoteSwap({ chainId: ctx.chainId, tokenIn, tokenOut, amountIn, sender, slippageBps })
+  const excludedPools = avoidPool ? [ctx.pool] : []
+  const quote = amountIn => quoteSwap({ chainId: ctx.chainId, tokenIn, tokenOut, amountIn, sender, slippageBps, excludedPools })
+  const dust = e => e.priceImpactTooHigh && e.amountInUsd < MAX_SKIPPED_ZAP_SWAP_USD
 
   const routes = []
   if (!isTiny(amount)) {
-    // Selling into the position's own pool moves the price the add is made at; thin pools need a smaller swap.
-    let route = inRange ? await quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amount, quote }) : null
-    if (!route) {
-      for (let i = 0; i < MAX_ZAP_QUOTES; i++) {
-        route = await quote(amount)
-        if (amount === available) break
-        let next = sizeFor(route.amountOut, route.amountIn)
-        if (next > available) next = available
-        const diff = next > amount ? next - amount : amount - next
-        if (diff * 10000n <= amount * ZAP_SWAP_TOLERANCE_BP) break
-        amount = next
+    try {
+      // Selling into the position's own pool moves the price the add is made at; thin pools need a smaller swap.
+      // (Skipped when the route avoids the pool: its price no longer moves.)
+      let route = inRange && !avoidPool ? await quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amount, quote }) : null
+      if (!route) {
+        for (let i = 0; i < MAX_ZAP_QUOTES; i++) {
+          route = await quote(amount)
+          if (amount === available) break
+          let next = sizeFor(route.amountOut, route.amountIn)
+          if (next > available) next = available
+          const diff = next > amount ? next - amount : amount - next
+          if (diff * 10000n <= amount * ZAP_SWAP_TOLERANCE_BP) break
+          amount = next
+        }
       }
+      // A retry sells a smaller share of the planned amount, as planWithdraw does.
+      if (swapInputScaleBps !== undefined) route = await quote(route.amountIn * BigInt(swapInputScaleBps) / 10000n)
+      routes.push(route)
+    } catch (e) {
+      if (!dust(e)) throw e
+      console.warn(`Skipping a dust zap-in swap the aggregator can't price: ${e.message}`)
     }
-    // A retry sells a smaller share of the planned amount, as planWithdraw does.
-    if (swapInputScaleBps !== undefined) route = await quote(route.amountIn * BigInt(swapInputScaleBps) / 10000n)
-    routes.push(route)
   }
 
   // The inventory each leg is minted from: what is kept, plus the swap's guaranteed minimum output.
