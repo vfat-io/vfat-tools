@@ -402,7 +402,7 @@ export async function buildRebalance({ chainId, poolData, nftId, provider, minPr
 
 // NftHarvest for a claim to `out`: claims in `out`, non-transferrable or worth < $0.10 are kept
 // as-is, the rest are swapped. Ported from the quote API's planHarvest / buildHarvestRoute.
-async function planHarvest(ctx, fees, out, slippageBps, { keepOnError = false } = {}) {
+export async function planHarvest(ctx, fees, out, slippageBps, { keepOnError = false } = {}) {
   const wrappedOut = wrapped(ctx, out)
   const sickle = await holder(ctx)
   const blocked = (ctx.chain.nonTransferrableTokens || []).map(t => t.toLowerCase())
@@ -415,7 +415,8 @@ async function planHarvest(ctx, fees, out, slippageBps, { keepOnError = false } 
       const tiny = typeof route.amountInUsd === 'number' && Number.isFinite(route.amountInUsd) && route.amountInUsd < MIN_HARVEST_SWAP_VALUE_USD
       return tiny ? { keep: claim } : { route }
     } catch (error) {
-      if (!keepOnError) throw error
+      const zeroOutput = error?.code === 'ZERO_OUTPUT' || /zero output amount/i.test(error?.message || '')
+      if (!keepOnError && !zeroOutput) throw error
       console.warn(`Keeping unswapped harvest token ${claim.token} after quote failure:`, error?.message || error)
       return { keep: claim }
     }

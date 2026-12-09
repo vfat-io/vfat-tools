@@ -1,7 +1,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { createProxyHandler, parseUsdAmount } from '../server/proxy.mjs'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createProxyHandler, parseUsdAmount } from '../server/proxy-handler.mjs'
 import {
   getSqrtRatioAtTick,
   calculateUserLiquidity,
@@ -11,6 +16,7 @@ import {
   canBuildLocally,
   targetRange,
   planZapIn,
+  planHarvest,
   readNftSettings,
 } from '../src/js/sickle/builder.js'
 import { quoteSwap } from '../src/js/sickle/swap.js'
@@ -677,4 +683,87 @@ test('proxy retains client-disconnect cancellation through body streaming and ca
       assert.equal(swapUrls.length, 1, 'must not issue route/build after client disconnect')
     }
   )
+})
+
+test('proxy entrypoint listens unconditionally via symlinked path and dynamic import', async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxy-smoke-'))
+  const linkedRoot = path.join(tmpDir, 'current')
+  fs.symlinkSync(repoRoot, linkedRoot)
+
+  const waitListening = (args) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      env: { ...process.env, PORT: '0', HOST: '127.0.0.1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let out = ''
+    let settled = false
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true
+        child.kill('SIGKILL')
+        reject(new Error(`proxy did not listen in time; output=${out}`))
+      }
+    }, 5000)
+    const onData = (chunk) => {
+      out += chunk.toString()
+      if (!settled && /\[proxy\] listening on http:\/\/127\.0\.0\.1:\d+/.test(out)) {
+        settled = true
+        clearTimeout(timer)
+        child.kill('SIGTERM')
+        resolve(out)
+      }
+    }
+    child.stdout.on('data', onData)
+    child.stderr.on('data', onData)
+    child.on('exit', (code) => {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        reject(new Error(`proxy exited early with code ${code}; output=${out}`))
+      }
+    })
+  })
+
+  try {
+    await waitListening([path.join(linkedRoot, 'server', 'proxy.mjs')])
+    const entryUrl = pathToFileURL(path.join(repoRoot, 'server', 'proxy.mjs')).href
+    await waitListening(['-e', `import(${JSON.stringify(entryUrl)})`])
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('planHarvest keeps zero-output dust claims unswapped instead of failing harvest-to-token', async () => {
+  const prevFetch = globalThis.fetch
+  const prevWindow = globalThis.window
+  globalThis.window = { location: { hostname: 'vfat.tools', protocol: 'https:' } }
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      error: 'Swap route returned zero output amount',
+      code: 'ZERO_OUTPUT',
+    }), { status: 502 })
+
+    const result = await planHarvest(
+      {
+        chainId: 42161,
+        chain: { wrappedNative: ADDR_B, nonTransferrableTokens: [] },
+        tokens: [ADDR_A, ADDR_B],
+        nftManager: ARB_UNIV3_MANAGER,
+        staking: ADDR_C,
+        tokenId: 1n,
+        holder: Promise.resolve(ADDR_C),
+        extraData: '0x',
+      },
+      [100000000n, 0n],
+      ADDR_B,
+      50
+    )
+    assert.equal(result.swaps.length, 0)
+    assert.ok(result.outputTokens.includes(ADDR_A))
+    assert.ok(result.sweepTokens.includes(ADDR_A))
+  } finally {
+    globalThis.fetch = prevFetch
+    globalThis.window = prevWindow
+  }
 })

@@ -79,7 +79,7 @@ export async function quoteSwap({ chainId, tokenIn, tokenOut, amountIn, sender, 
     hops,
   }
 
-  if (route.amountOut <= 0n) throw new Error('Swap route returned zero output amount')
+  if (route.amountOut <= 0n) throw Object.assign(new Error('Swap route returned zero output amount'), { code: 'ZERO_OUTPUT' })
   if (route.router !== KYBER_ROUTER) throw new Error(`Swap route uses a router Sickle does not whitelist: ${route.router}`)
   if (route.tokenIn !== tokenIn.toLowerCase() || route.tokenOut !== tokenOut.toLowerCase() || route.amountIn !== BigInt(amountIn)) {
     throw new Error('Swap route does not match the requested swap')
@@ -132,7 +132,7 @@ async function fetchFromProxy(query, timeoutMs = SWAP_QUOTE_TIMEOUT_MS) {
       const body = await resp.json().catch(() => null)
       if (resp.ok && body?.data) return body
       // A 4xx/502 answer is the proxy's verdict on this swap; another base would give the same.
-      if (body?.error) throw Object.assign(new Error(`Swap quote failed: ${body.error}`), { final: true })
+      if (body?.error) throw Object.assign(new Error(`Swap quote failed: ${body.error}`), { final: true, code: body.code })
       lastError = new Error(`Swap quote failed (${resp.status})`)
     } catch (e) {
       if (e?.final) throw e
