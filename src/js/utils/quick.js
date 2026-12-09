@@ -39,11 +39,12 @@ const downKey = 40;
 const bKey = 66;
 const enterKey = 13;
 
-window.onload = () => {
+window.addEventListener("load", () => {
     const quickEl = document.getElementById("quick");
     const quickInputEl = document.getElementById("quick-input");
     const quickFormEl = document.getElementById("quick-form");
     const quickDropdownEl = document.getElementById("quick-dropdown");
+    if (!quickEl || !quickInputEl || !quickDropdownEl) return;
     const fuse = new Fuse(searchKeywords, {
         includeScore: true,
         keys: ["title", "tags", "link"]
@@ -60,7 +61,7 @@ window.onload = () => {
         quickEl.style.display = "none";
     }
     })
-    quickInputEl?.addEventListener("input", (event) => {
+    quickInputEl.addEventListener("input", (event) => {
         const data = String(event.target.value).toLowerCase();
         quickDropdownEl.innerHTML = fuse.search(data)
             .map(
@@ -69,9 +70,9 @@ window.onload = () => {
             ).join("");
     })
     let currentIndex = null;
-    quickInputEl?.addEventListener("keydown", (event) => {
+    quickInputEl.addEventListener("keydown", (event) => {
         if (event.which === enterKey) {
-            quickDropdownEl.querySelector(".active a").click();
+            quickDropdownEl.querySelector(".active a")?.click();
             return;
         }
         const allLi = quickDropdownEl.querySelectorAll("li");
@@ -110,4 +111,4 @@ window.onload = () => {
     quickFormEl?.addEventListener("submit", (event) => {
         event.preventDefault();
     })
-}
+})

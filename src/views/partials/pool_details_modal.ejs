@@ -8,7 +8,8 @@
 <script>
     document
         .getElementById("close-pool-details-modal")
-        .onclick = () => {
+        .onclick = (event) => {
+            if (event) event.preventDefault()
             document.getElementById("pool-details-modal").style.display = 'none'
             document.getElementById("pool-details-content").innerHTML = ''
         }
