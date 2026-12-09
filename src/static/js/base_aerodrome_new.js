@@ -49,21 +49,50 @@ const CURRENT_CL_GAUGE_ABI = CL_GAUGE_ABI.filter(item => item.name !== "earned")
   { type: "function", name: "claimEmissions", stateMutability: "nonpayable", inputs: [{ name: "account", type: "address" }, { name: "recipient", type: "address" }, { name: "tokenIds", type: "uint256[]" }], outputs: [] }
 ]);
 
-async function loadCurrentClPools(App) {
-  const factory = new ethcall.Contract(CURRENT_CL_FACTORY_ADDRESS, CL_FACTORY_ABI);
-  const [length] = await App.ethcallProvider.all([factory.allPoolsLength()]);
-  const pools = [];
-  for (let start = 0; start < Number(length); start += 200) {
-    const count = Math.min(200, Number(length) - start);
-    const addresses = await App.ethcallProvider.all(Array.from({ length: count }, (_, i) => factory.allPools(start + i)));
-    const gauges = await App.ethcallProvider.all(addresses.map(address => new ethcall.Contract(address, CL_TOKEN_ABI).gauge()));
-    addresses.forEach((lpToken, i) => {
-      if (gauges[i] !== ethers.constants.AddressZero) {
-        pools.push({ lpToken, gauge: gauges[i], isCurrent: true });
-      }
-    });
+function escapeAeroHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[ch]));
+}
+
+async function tryAllChunked(ethcallProvider, calls, chunkSize = 200) {
+  const results = [];
+  for (let start = 0; start < calls.length; start += chunkSize) {
+    const chunk = calls.slice(start, start + chunkSize);
+    const batch = typeof ethcallProvider.tryAll === 'function'
+      ? await ethcallProvider.tryAll(chunk)
+      : await ethcallProvider.all(chunk);
+    results.push(...batch);
   }
-  return pools;
+  return results;
+}
+
+async function loadCurrentClPools(App) {
+  try {
+    const factory = new ethcall.Contract(CURRENT_CL_FACTORY_ADDRESS, CL_FACTORY_ABI);
+    const [length] = await App.ethcallProvider.tryAll([factory.allPoolsLength()]);
+    const total = length ? Number(length) : 0;
+    const pools = [];
+    for (let start = 0; start < total; start += 200) {
+      const count = Math.min(200, total - start);
+      const addresses = await App.ethcallProvider.tryAll(Array.from({ length: count }, (_, i) => factory.allPools(start + i)));
+      const validAddresses = addresses.filter(Boolean);
+      const gauges = await App.ethcallProvider.tryAll(validAddresses.map(address => new ethcall.Contract(address, CL_TOKEN_ABI).gauge()));
+      validAddresses.forEach((lpToken, i) => {
+        if (gauges[i] && gauges[i] !== ethers.constants.AddressZero) {
+          pools.push({ lpToken, gauge: gauges[i], isCurrent: true });
+        }
+      });
+    }
+    return pools;
+  } catch (error) {
+    console.warn('Failed to load current CL pools:', error);
+    return [];
+  }
 }
 
 async function main() {
@@ -154,10 +183,10 @@ async function main() {
   const cl_gauge_contracts = cl_pools.map(a => new ethcall.Contract(a.gauge, CL_GAUGE_ABI));
   const cl_balanceOf_calls = cl_gauge_contracts.map(c => c.stakedValues(App.YOUR_ADDRESS));
   console.log('call stakedValues');
-  const cl_balanceOfs = await App.ethcallProvider.all(cl_balanceOf_calls);
+  const cl_balanceOfs = await tryAllChunked(App.ethcallProvider, cl_balanceOf_calls, 200);
 
   for (let i = 0; i < cl_pools.length; i++) {
-    if (cl_balanceOfs[i].length > 0) {
+    if (Array.isArray(cl_balanceOfs[i]) && cl_balanceOfs[i].length > 0) {
       userClGauges.push(cl_pools[i])
     }
   }
@@ -237,7 +266,12 @@ async function loadClSynthetixPoolInfo(App, tokens, prices, stakingAbi, stakingA
       weeklyRewards: 0,
       usdPerWeek: 0,
       userStaked: 0,
-      earnings: 0,
+      earnings: [],
+      userOwnedNftIds: [],
+      userStakedNfts: [],
+      nftPositions: [],
+      token0Symbol: "",
+      token1Symbol: "",
       totalStakedNfts: 0,
       has_sickle_account: false
     }
@@ -282,7 +316,7 @@ async function loadClSynthetixPoolInfo(App, tokens, prices, stakingAbi, stakingA
   const stakeTokenTicker = stakeToken.symbol0 + '-' + stakeToken.symbol1;
   const rewardTokenTicker = rewardToken.symbol;
 
-  const rewardTokenPrice = prices[rewardTokenAddress]?.usd;
+  const rewardTokenPrice = (prices[rewardTokenAddress.toLowerCase()] ?? prices[rewardTokenAddress])?.usd;
 
   const weeklyRewards = isCurrent ? null : (Date.now() / 1000 > periodFinish) ? 0 : rewardRate / 1e18 * 604800;
 
@@ -373,17 +407,21 @@ async function printAerodromeClPool(App, info, chain = "eth", customURLs) {
       apr: 0
     }
   }
-  _print(`Pool - ${info.stakeTokenTicker}`)
+  const safeStakeTicker = escapeAeroHtml(info.stakeTokenTicker);
+  const safeRewardTicker = escapeAeroHtml(info.rewardTokenTicker);
+  const safeToken0Symbol = escapeAeroHtml(info.token0Symbol);
+  const safeToken1Symbol = escapeAeroHtml(info.token1Symbol);
+  _print(`Pool - ${safeStakeTicker}`)
   if (info.weeklyRewards !== null) {
-    _print(`| ${info.rewardTokenTicker} Per Week: ${info.weeklyRewards.toFixed(2)} ($${formatMoney(info.usdPerWeek)})`);
+    _print(`| ${safeRewardTicker} Per Week: ${info.weeklyRewards.toFixed(2)} ($${formatMoney(info.usdPerWeek)})`);
   }
 
   // Display staking info
-  _print(`| You are staking ${info.userStaked} ${info.stakeTokenTicker}`);
-  _print(`| <a target="_blank" href="https://basescan.org/address/${info.stakingAddress}#code">Base Scan</a>`);
+  _print(`| You are staking ${info.userStaked} ${safeStakeTicker}`);
+  _print(`| <a target="_blank" href="https://basescan.org/address/${escapeAeroHtml(info.stakingAddress)}#code">Base Scan</a>`);
 
   const approveTENDAndStake = async function (nftId) {
-    return clContract_stake(info.stakingAddress, nftId, App)
+    return clContract_stake(info.stakingAddress, nftId, App, info.nftManagerAddress)
   }
   const unstake = async function (nftId) {
     return clContract_withdraw(info.stakingAddress, nftId, App)
@@ -438,23 +476,23 @@ async function printAerodromeClPool(App, info, chain = "eth", customURLs) {
     }
   }
 
-  for (const [index, position] of info.nftPositions.entries() || []) {
+  for (const [index, position] of (info.nftPositions || []).entries()) {
     _print(`|    `)
-    _print(`|- Nft ID: ${position.nftId} (${position.amount0.toFixed(4)} ${info.token0Symbol} - ${position.amount1.toFixed(4)} ${info.token1Symbol})`);
+    _print(`|- Nft ID: ${escapeAeroHtml(position.nftId)} (${position.amount0.toFixed(4)} ${safeToken0Symbol} - ${position.amount1.toFixed(4)} ${safeToken1Symbol})`);
     let earnings
     let earningsUsd
     const earningsIndex = info.userStakedNfts.indexOf(position.nftId)
     if (earningsIndex !== -1) {
       earnings = info.earnings[earningsIndex]
       earningsUsd = earnings * info.rewardTokenPrice
-      const rewardLabel = `${earnings.toFixed(6)} ${info.rewardTokenTicker}${Number.isFinite(earningsUsd) ? ` ($${formatMoney(earningsUsd)})` : ""}`;
+      const rewardLabel = `${earnings.toFixed(6)} ${safeRewardTicker}${Number.isFinite(earningsUsd) ? ` ($${formatMoney(earningsUsd)})` : ""}`;
       if (info.has_sickle_account) {
         index < info.nftPositions.length - 1 ? _print_inline(`|    `) : _print_inline(`     `)
         _print_link(`Withdraw NFT`, () => sickle_unstake(position.nftId))
 
         if (window.Sickle) {
           index < info.nftPositions.length - 1 ? _print_inline(`|    `) : _print_inline(`     `)
-          _print_link(`Exit to Underlying (${position.amount0.toFixed(4)} ${info.token0Symbol} + ${position.amount1.toFixed(4)} ${info.token1Symbol})`, () => sickle_exitToUnderlying(position.nftId))
+          _print_link(`Exit to Underlying (${position.amount0.toFixed(4)} ${safeToken0Symbol} + ${position.amount1.toFixed(4)} ${safeToken1Symbol})`, () => sickle_exitToUnderlying(position.nftId))
           index < info.nftPositions.length - 1 ? _print_inline(`|    `) : _print_inline(`     `)
           _print_link(`Exit to 'ETH'`, () => sickle_exitToToken(position.nftId))
         }
@@ -645,25 +683,37 @@ const sickle_clContract_stake = async function (rewardPoolAddr, nftId, App, nftM
     await App.provider.waitForTransaction(tx.hash);
     window.location.reload();
   } catch (error) {
-    _print(`Deposit failed: ${error.reason || error.message}`);
+    _print(`Deposit failed: ${escapeAeroHtml(error.reason || error.message)}`);
   } finally {
     hideLoading();
   }
 }
 
-const clContract_stake = async function (rewardPoolAddr, nftId, App) {
+const clContract_stake = async function (rewardPoolAddr, nftId, App, nftManagerAddress = NFT_TOKEN_ADDRESS) {
   const signer = App.provider.getSigner()
-
+  const NFT_CONTRACT = new ethers.Contract(nftManagerAddress, NFT_AERO_ABI, signer)
   const REWARD_POOL = new ethers.Contract(rewardPoolAddr, CL_GAUGE_ABI, signer)
 
   showLoading()
-  REWARD_POOL.deposit(nftId, { gasLimit: 250000 })
-    .then(function (t) {
-      return App.provider.waitForTransaction(t.hash)
-    })
-    .catch(function () {
-      hideLoading()
-    })
+  try {
+    const [approved, approvedForAll] = await Promise.all([
+      NFT_CONTRACT.getApproved(nftId),
+      NFT_CONTRACT.isApprovedForAll(App.YOUR_ADDRESS, rewardPoolAddr)
+    ])
+    if (!approvedForAll && (!approved || approved.toLowerCase() !== rewardPoolAddr.toLowerCase())) {
+      await NFT_CONTRACT.callStatic.approve(rewardPoolAddr, nftId)
+      const approval = await NFT_CONTRACT.approve(rewardPoolAddr, nftId)
+      await App.provider.waitForTransaction(approval.hash)
+    }
+    await REWARD_POOL.callStatic.deposit(nftId)
+    const tx = await REWARD_POOL.deposit(nftId)
+    await App.provider.waitForTransaction(tx.hash)
+    window.location.reload()
+  } catch (error) {
+    _print(`Stake failed: ${escapeAeroHtml(error.reason || error.message)}`)
+  } finally {
+    hideLoading()
+  }
 }
 
 const sickle_clContract_withdraw = async function (rewardPoolAddr, nftId, App, nftManagerAddress = NFT_TOKEN_ADDRESS) {
@@ -692,7 +742,7 @@ const sickle_clContract_withdraw = async function (rewardPoolAddr, nftId, App, n
     })
     .then(() => window.location.reload())
     .catch(function (error) {
-      _print(`Withdraw failed: ${error.reason || error.message}`);
+      _print(`Withdraw failed: ${escapeAeroHtml(error.reason || error.message)}`);
       hideLoading()
     })
 }
@@ -703,13 +753,16 @@ const clContract_withdraw = async function (rewardPoolAddr, nftId, App) {
   const REWARD_POOL = new ethers.Contract(rewardPoolAddr, CL_GAUGE_ABI, signer)
 
   showLoading()
-  REWARD_POOL.withdraw(nftId, { gasLimit: 250000 })
-    .then(function (t) {
-      return App.provider.waitForTransaction(t.hash)
-    })
-    .catch(function () {
-      hideLoading()
-    })
+  try {
+    await REWARD_POOL.callStatic.withdraw(nftId)
+    const tx = await REWARD_POOL.withdraw(nftId)
+    await App.provider.waitForTransaction(tx.hash)
+    window.location.reload()
+  } catch (error) {
+    _print(`Withdraw failed: ${escapeAeroHtml(error.reason || error.message)}`)
+  } finally {
+    hideLoading()
+  }
 }
 
 const clContract_decrease = async function (rewardPoolAddr, nftId, App) {
@@ -766,7 +819,7 @@ const sickle_clContract_claim = async function (rewardPoolAddr, nftId, App, nftM
     })
     .then(() => window.location.reload())
     .catch(function (error) {
-      _print(`Claim failed: ${error.reason || error.message}`);
+      _print(`Claim failed: ${escapeAeroHtml(error.reason || error.message)}`);
       hideLoading()
     })
 }
@@ -786,7 +839,7 @@ const clContract_claim = async function (rewardPoolAddr, nftId, App, isCurrent =
     })
     .then(() => window.location.reload())
     .catch(function (error) {
-      _print(`Claim failed: ${error.reason || error.message}`);
+      _print(`Claim failed: ${escapeAeroHtml(error.reason || error.message)}`);
       hideLoading()
     })
 }

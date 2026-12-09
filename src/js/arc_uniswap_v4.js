@@ -102,7 +102,7 @@ const UniswapV4Page = (function () {
   const slotHex = value => ethers.utils.hexZeroPad('0x' + value.toString(16), 32)
   const e = (tag, options) => { const node = document.createElement(tag); const o = options || {}; if (o.text !== undefined) node.textContent = o.text; if (o.className) node.className = o.className; if (o.id) node.id = o.id; if (o.type) node.type = o.type; if (o.disabled) node.disabled = true; return node }
   const append = (parent, ...children) => { children.forEach(child => parent.appendChild(child)); return parent }
-  const button = (label, fn, disabled) => { const node = e('button', { type: 'button', text: '[ ' + label + ' ]', className: 'arcv4-action', disabled: disabled || state.sending }); node.addEventListener('click', function () { Promise.resolve(fn()).catch(error => setStatus(errText(error), 'error')) }); return node }
+  const button = (label, fn, disabled) => { const node = e('button', { type: 'button', text: '[ ' + label + ' ]', className: 'arcv4-action', disabled: disabled || state.sending }); node.addEventListener('click', function () { Promise.resolve().then(fn).catch(error => setStatus(errText(error), 'error')) }); return node }
   /* Arc's own RPC first; the rest are public fallbacks for when it is unreachable. ?rpc=<url> overrides them. */
   const officialRpc = 'https://rpc.mainnet.arc.io'
   const rpcEndpoints = (function () {
@@ -141,9 +141,9 @@ const UniswapV4Page = (function () {
         const controller = new window.AbortController(); const timer = window.setTimeout(function () { controller.abort() }, timeout || 30000)
         try {
           let response
-          try { response = await window.fetch(currentRpc(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: controller.signal }) } catch (error) { if (error && error.name !== 'AbortError') error.transport = true; throw error }
+          try { response = await window.fetch(currentRpc(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: controller.signal }) } catch (error) { if (error) error.transport = true; throw error }
           const text = await response.text(); let body = null; try { body = JSON.parse(text) } catch (_) {}
-          if (response.status === 429 || body && body.error && (body.error.code === -32005 || /rate limit/i.test(body.error.message || ''))) { limitedRate = true; throw new Error('RPC busy.') }
+          if (response.status === 429 || body && body.error && (body.error.code === -32005 || /rate limit/i.test(body.error.message || ''))) { limitedRate = true; const error = new Error('RPC busy.'); error.transport = rpcEndpoints.length > 1; throw error }
           if (!response.ok || !body) throw unreachableError()
           if (body.error) { const error = new Error(body.error.message || 'RPC error.'); error.rpc = true; error.data = body.error.data; throw error }
           return body.result
@@ -404,11 +404,13 @@ const UniswapV4Page = (function () {
 
   async function loadFees (generation, subset) {
     const pools = subset || state.pools
-    const blocks = Math.ceil(feeTargetSeconds / state.blockSeconds); const floor = Math.max(positionManagerBlock, state.head - blocks)
+    const targetSeconds = subset && state.feeSeconds ? state.feeSeconds : feeTargetSeconds
+    const blocks = Math.ceil(targetSeconds / state.blockSeconds); const floor = Math.max(positionManagerBlock, state.head - blocks)
     const ranges = []; for (let to = state.head; to >= floor; to -= logSpan + 1) ranges.push([Math.max(floor, to - logSpan), to])
     pools.forEach(pool => { pool.fee0 = 0; pool.fee1 = 0; pool.swaps = 0 })
     const ids = pools.filter(pool => pool.ready).map(pool => pool.id)
-    let covered = state.head + 1; state.feeFailures = 0
+    let covered = state.head + 1
+    if (!subset) state.feeFailures = 0
     for (let index = 0; index < ranges.length; index += 1) {
       if (generation !== state.generation) return
       if (!subset) setStatus('Fees · ' + (index + 1) + '/' + ranges.length)
@@ -416,13 +418,14 @@ const UniswapV4Page = (function () {
       for (let attempt = 0; attempt < 3 && !logs; attempt += 1) {
         try { logs = await getLogs({ address: address.poolManager, topics: [swapTopic, ids] }, ranges[index][0], ranges[index][1]) } catch (_) { if (attempt < 2) await pause(5000 * (attempt + 1)) }
       }
-      if (!logs) { state.feeFailures += 1; break }
+      if (!logs) { if (!subset) state.feeFailures += 1; break }
       logs.forEach(function (log) { const pool = state.poolMap.get(lower(log.topics[1])); if (pool && pools.includes(pool)) applySwap(pool, log) })
       covered = ranges[index][0]
-      state.feeSeconds = Math.max(1, (state.head - covered + 1) * state.blockSeconds)
+      if (!subset) state.feeSeconds = Math.max(1, (state.head - covered + 1) * state.blockSeconds)
       compute(); render()
     }
-    state.feesReady = true; compute(); render()
+    if (!subset) state.feesReady = true
+    compute(); render()
   }
 
   function poolName (pool) { return token(pool.token0).symbol + ' / ' + token(pool.token1).symbol }
@@ -580,9 +583,10 @@ const UniswapV4Page = (function () {
   function mergePositions (found) {
     const map = new Map(state.positions.map(position => [position.id, position]))
     found.forEach(position => map.set(position.id, position))
-    state.positions = [...map.values()].sort((a, b) => (b.value || 0) - (a.value || 0) || Number(b.id) - Number(a.id))
+    state.positions = [...map.values()]
     rememberIds(state.positions.map(position => position.id))
     compute()
+    state.positions.sort((a, b) => (b.value || 0) - (a.value || 0) || Number(b.id) - Number(a.id))
   }
 
   async function loadPositions () {
@@ -671,10 +675,12 @@ const UniswapV4Page = (function () {
     try {
       if (action.last === 'amount0') {
         const amount = parseUnits(action.amount0, info0.decimals, info0.symbol, true)
-        if (price < b) { const liquidity = liquidityFor0(price > a ? price : a, b, amount); const amounts = amountsForLiquidity(price, a, b, liquidity); setField('amount1', inputText(amounts[1], info1.decimals)) }
+        if (price >= b) { setField('amount0', '0') }
+        else { const liquidity = liquidityFor0(price > a ? price : a, b, amount); const amounts = amountsForLiquidity(price, a, b, liquidity); setField('amount1', inputText(amounts[1], info1.decimals)) }
       } else {
         const amount = parseUnits(action.amount1, info1.decimals, info1.symbol, true)
-        if (price > a) { const liquidity = liquidityFor1(a, price < b ? price : b, amount); const amounts = amountsForLiquidity(price, a, b, liquidity); setField('amount0', inputText(amounts[0], info0.decimals)) }
+        if (price <= a) { setField('amount1', '0') }
+        else { const liquidity = liquidityFor1(a, price < b ? price : b, amount); const amounts = amountsForLiquidity(price, a, b, liquidity); setField('amount0', inputText(amounts[0], info0.decimals)) }
       }
     } catch (_) {}
     renderPreview(); renderAddButtons()
@@ -952,9 +958,8 @@ const UniswapV4Page = (function () {
 
   async function start () {
     bindUi()
-    const passive = restoreInjected().catch(error => setStatus(errText(error), 'error'))
     await load()
-    await passive
+    await restoreInjected().catch(error => setStatus(errText(error), 'error'))
     render()
   }
 

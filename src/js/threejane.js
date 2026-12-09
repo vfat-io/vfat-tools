@@ -160,7 +160,19 @@ const ThreeJanePage = (function () {
     return [].concat(...output)
   }
   async function keyed (calls) { const values = await batch(calls); const result = {}; calls.forEach(function (call, index) { result[call.key] = values[index] }); return result }
-  async function convex (kind, path, args) { const response = await fetch(convexUrl + kind, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: path, args: args || {}, format: 'json' }) }); if (!response.ok) throw new Error('3Jane reward service returned HTTP ' + response.status); const body = await response.json(); if (body.status !== 'success') throw new Error(body.errorMessage || '3Jane reward service returned an error'); return body.value }
+  async function convex (kind, path, args) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    const timer = controller ? window.setTimeout(function () { controller.abort() }, 15000) : null
+    try {
+      const response = await fetch(convexUrl + kind, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: path, args: args || {}, format: 'json' }), signal: controller ? controller.signal : undefined })
+      if (!response.ok) throw new Error('3Jane reward service returned HTTP ' + response.status)
+      const body = await response.json()
+      if (body.status !== 'success') throw new Error(body.errorMessage || '3Jane reward service returned an error')
+      return body.value
+    } finally {
+      if (timer) window.clearTimeout(timer)
+    }
+  }
 
   async function readVault (entry, iface) {
     const one = ethers.BigNumber.from(10).pow(entry.shareDecimals)
@@ -531,11 +543,24 @@ const ThreeJanePage = (function () {
     state.wallet.merkleClaim = await convex('action', 'farm:getMerkleClaim', { address: state.account, merkleRoot: state.jane.root }).catch(function (error) { console.warn('JANE proof unavailable', errText(error)); return null })
     loading()
   }
-  async function adopt (provider, accounts, walletChain, hydrate) { if (!provider || !accounts || !accounts[0]) return false; state.eip1193 = provider; state.account = ethers.utils.getAddress(accounts[0]); state.walletChain = lower(walletChain); if (!state.bound && provider.on) { state.bound = true; provider.on('accountsChanged', function () { restore(true).catch(fatal) }); provider.on('chainChanged', function () { restore(true).catch(fatal) }) } render(); if (hydrate !== false) { await hydrateWallet(); render() } return true }
+  async function adopt (provider, accounts, walletChain, hydrate) {
+    state.eip1193 = provider
+    state.account = accounts && accounts[0] ? ethers.utils.getAddress(accounts[0]) : null
+    state.walletChain = walletChain ? lower(walletChain) : state.walletChain
+    if (provider && state.boundProvider !== provider && provider.on) {
+      state.boundProvider = provider
+      provider.on('accountsChanged', function (nextAccounts) { adopt(provider, nextAccounts || [], state.walletChain, true).catch(error => setStatus(errText(error), 'error')) })
+      provider.on('chainChanged', function (nextChain) { adopt(provider, state.account ? [state.account] : [], nextChain, true).catch(error => setStatus(errText(error), 'error')) })
+    }
+    if (!state.account) { render(); return false }
+    render()
+    if (hydrate !== false) { await hydrateWallet(); render() }
+    return true
+  }
   async function restore (hydrate) { const provider = injected(); if (!provider) { state.account = null; state.walletChain = null; render(); return false } try { const result = await Promise.all([provider.request({ method: 'eth_accounts' }), provider.request({ method: 'eth_chainId' })]); if (!result[0] || !result[0][0]) { state.account = null; state.walletChain = result[1]; render(); return false } return adopt(provider, result[0], result[1], hydrate) } catch (_) { state.account = null; render(); return false } }
   async function connectInjected () { const provider = injected(); if (!provider) return connectOther(); const accounts = await provider.request({ method: 'eth_requestAccounts' }); await adopt(provider, accounts, await provider.request({ method: 'eth_chainId' }), true) }
   async function connectOther () { const reown = await import('./config.js'); if (!reown.REOWN_PROJECT_ID) throw new Error('Optional wallet support is unavailable.'); const kit = reown.createAppKitInstance(); if (!kit) throw new Error('Optional wallet support is unavailable.'); const onAccount = async function (account) { if (!account || !account.isConnected) return; const provider = await kit.getWalletProvider(); await adopt(provider, await provider.request({ method: 'eth_accounts' }), await provider.request({ method: 'eth_chainId' }), true); if (state.reownUnsubscribe) { state.reownUnsubscribe(); state.reownUnsubscribe = null } }; if (kit.getAddress && kit.getAddress()) return onAccount({ isConnected: true }); if (!state.reownUnsubscribe && kit.subscribeAccount) state.reownUnsubscribe = kit.subscribeAccount(value => onAccount(value).catch(error => setStatus(errText(error), 'error'))); await kit.open() }
-  async function switchChain () { if (!state.eip1193) throw new Error('Connect a wallet first.'); await state.eip1193.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: chain.id }] }); await restore(true) }
+  async function switchChain () { if (!state.eip1193) throw new Error('Connect a wallet first.'); await state.eip1193.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: chain.id }] }); const nextChain = await state.eip1193.request({ method: 'eth_chainId' }); await adopt(state.eip1193, state.account ? [state.account] : [], nextChain, true) }
   async function refreshAll () { await discover(); await hydrateWallet(); render() }
   function bind () {
     byId('jane-connect').addEventListener('click', () => connectInjected().catch(error => setStatus(errText(error), 'error')))

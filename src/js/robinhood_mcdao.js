@@ -234,7 +234,7 @@ const McDaoPage = (function () {
     node.textContent = 'Genesis · ' + state.farms.length + ' pools · ' + priced + '/' + state.farms.length + ' priced · ' + campaignPhase() + ' · ' + (finite(totalRate) ? compact(totalRate, 4) + ' gMCD/s' : '—')
   }
 
-  const button = (label, fn, disabled) => { const node = e('button', { type: 'button', text: '[ ' + label + ' ]', className: 'mcdao-action', disabled: disabled || state.sending }); node.addEventListener('click', () => fn().catch(error => setStatus(errText(error), 'error'))); return node }
+  const button = (label, fn, disabled) => { const node = e('button', { type: 'button', text: '[ ' + label + ' ]', className: 'mcdao-action', disabled: disabled || state.sending }); node.addEventListener('click', () => Promise.resolve().then(fn).catch(error => setStatus(errText(error), 'error'))); return node }
   function addHeader (table, labels) { const row = table.insertRow(); labels.forEach(label => row.appendChild(e('th', { text: label }))) }
   function addCell (row, text, className) { row.appendChild(e('td', { text, className })) }
   function nameCell (title, line) { const cell = e('td'); cell.appendChild(e('span', { text: title, className: 'mcdao-name' })); if (line) cell.appendChild(e('span', { text: line, className: 'mcdao-sub' })); return cell }
@@ -373,7 +373,7 @@ const McDaoPage = (function () {
       const input = e('input'); input.value = a.amount; input.inputMode = 'decimal'
       input.addEventListener('input', () => { a.amount = input.value })
       row.appendChild(input)
-      if (state.actionInfo) row.appendChild(button('max', () => { a.amount = a.kind === 'withdraw' ? format(state.actionInfo.staked, asset.decimals) : format(state.actionInfo.balance, asset.decimals); renderAction() }))
+      if (state.actionInfo) row.appendChild(button('max', () => { a.amount = a.kind === 'withdraw' ? format(state.actionInfo.staked, asset.decimals, asset.decimals) : format(state.actionInfo.balance, asset.decimals, asset.decimals); renderAction() }))
       box.appendChild(row)
       if (state.actionInfo) box.appendChild(e('p', { text: 'wallet ' + format(state.actionInfo.balance, asset.decimals) + ' · staked ' + format(state.actionInfo.staked, asset.decimals) }))
       if (a.kind === 'deposit' && a.farm.depositFeeBps) box.appendChild(e('p', { text: 'Deposit fee ' + (a.farm.depositFeeBps / 100).toFixed(2) + '% taken from the amount.' }))
