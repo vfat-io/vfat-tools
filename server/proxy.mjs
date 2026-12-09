@@ -5,7 +5,7 @@ import { createProxyHandler } from './proxy-handler.mjs'
 // `process.env` (e.g. systemd EnvironmentFile=...).
 // No .env parsing/loading happens in this file.
 
-const PORT = Number(process.env.PORT ?? 8787)
+const PORT = Number(process.env.PORT || 8787)
 const HOST = process.env.HOST || '127.0.0.1'
 
 if (!process.env.ETHERSCAN_API_KEY) {
