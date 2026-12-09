@@ -219,7 +219,7 @@ async function getGeneralBhToken(App, vault, address, stakingAddress) {
   }
 }
 
-async function getDlpPool(App, dlpPool, tokenAddress, originTokenAddress, stakingAddress) {
+async function getGeneralDlpPool(App, dlpPool, tokenAddress, originTokenAddress, stakingAddress) {
   const ownerAddress = await dlpPool._OWNER_();
   const originToken = await getGeneralToken(App, originTokenAddress, ownerAddress);
   const totalSupply = await dlpPool.totalSupply();
@@ -260,7 +260,7 @@ async function getGeneralStoredToken(App, tokenAddress, stakingAddress, type) {
     case "dlp":
       const dlpPool = new ethers.Contract(tokenAddress, GENERAL_GENERAL_DLP_ABI, App.provider);
       const originTokenAddress = await dlpPool.originToken();
-      return await getDlpPool(App, dlpPool, tokenAddress, originTokenAddress, stakingAddress);
+      return await getGeneralDlpPool(App, dlpPool, tokenAddress, originTokenAddress, stakingAddress);
     case "wantVault":
       const wantVault = new ethers.Contract(tokenAddress, GENERAL_VAULT_WANT_ABI, App.provider);
       return await getGeneralWantVault(App, wantVault, tokenAddress, stakingAddress);
@@ -327,7 +327,7 @@ async function getGeneralToken(App, tokenAddress, stakingAddress) {
   try {
     const pool = new ethers.Contract(tokenAddress, GENERAL_GENERAL_DLP_ABI, App.provider);
     const originTokenAddress = await pool.originToken();
-    const dlpPool = await getDlpPool(App, pool, tokenAddress, originTokenAddress, stakingAddress);
+    const dlpPool = await getGeneralDlpPool(App, pool, tokenAddress, originTokenAddress, stakingAddress);
     window.localStorage.setItem(tokenAddress, "dlp");
     return dlpPool;
   }
@@ -512,7 +512,7 @@ async function loadGeneralSynthetixPoolInfo(App, tokens, prices, stakingAbi, sta
 }
 
 async function loadGeneralSynthetixPool(App, tokens, prices, abi, address, rewardTokenFunction, stakeTokenFunction, chain) {
-  const info = await loadGeneralSynthetixPoolInfo(App, tokens, prices, abi, address, rewardTokenFunction, stakeTokenFunction);
+  const info = await loadGeneralSynthetixPoolInfo(App, tokens, prices, abi, address, rewardTokenFunction, stakeTokenFunction, chain);
   if (!info) return null;
   return await printSynthetixPool(App, info, chain);
 }
@@ -711,7 +711,7 @@ async function loadGeneralChefContract(App, tokens, prices, chef, chefAddress, c
 
   _print(`Showing incentivized pools only.\n`);
 
-  var tokens = {};
+  tokens = tokens || {};
 
   const rewardTokenAddress = await chefContract.callStatic[rewardTokenFunction]();
   const rewardToken = await getGeneralToken(App, rewardTokenAddress, chefAddress);
@@ -740,7 +740,7 @@ async function loadGeneralChefContract(App, tokens, prices, chef, chefAddress, c
   _print("Finished reading smart contracts.\n");
 
   let aprs = []
-  for (i = 0; i < poolCount; i++) {
+  for (let i = 0; i < poolCount; i++) {
     if (poolPrices[i]) {
       const apr = printChefPool(App, chefAbi, chefAddress, prices, tokens, poolInfos[i], i, poolPrices[i],
         totalAllocPoints, rewardsPerWeek, rewardTokenTicker, rewardTokenAddress,
@@ -773,7 +773,7 @@ async function loadGeneralChefContract(App, tokens, prices, chef, chefAddress, c
 async function loadMultipleGeneralSynthetixPools(App, tokens, prices, pools, chain, customURLs) {
   let totalStaked = 0, totalUserStaked = 0, individualAPRs = [];
   const infos = await Promise.all(pools.map(p =>
-    loadGeneralSynthetixPoolInfo(App, tokens, prices, p.abi, p.address, p.rewardTokenFunction, p.stakeTokenFunction)));
+    loadGeneralSynthetixPoolInfo(App, tokens, prices, p.abi, p.address, p.rewardTokenFunction, p.stakeTokenFunction, chain)));
   for (const i of infos.filter(i => i?.poolPrices)) {
     let p = await printSynthetixPool(App, i, chain, customURLs);
     totalStaked += p.staked_tvl || 0;

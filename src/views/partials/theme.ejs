@@ -24,7 +24,8 @@
         }
     }
 
-    function setTheme() {
+    function setTheme(event) {
+        if (event) event.preventDefault();
         let currentTheme = localStorage.getItem('theme');
         if (currentTheme === "dark") {
             setLightMode();

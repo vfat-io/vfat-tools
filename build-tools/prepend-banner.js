@@ -14,10 +14,16 @@ import {
   Dir,
 } from '../globals'
 
+const webpackHashed = /\.[a-f0-9]{20,32}\.[^.]+$/
+
 function transformer({
   filename,
   sourcePath
 }) {
+  if (filename.endsWith('.map') || webpackHashed.test(filename)) {
+    return
+  }
+
   const filePath = resolve(sourcePath, filename)
   let fileContents = fs.readFileSync(filePath, 'utf-8')
 
@@ -29,11 +35,7 @@ function transformer({
         `* Copyright ${(new Date()).getFullYear()}. MIT Licensed.\n` +
         '*/\n\n'}${fileContents}`
 
-  fs.writeFile(filePath, fileContents, (writeFileError) => {
-    if (writeFileError) {
-      throw Error(writeFileError)
-    }
-  })
+  fs.writeFileSync(filePath, fileContents, 'utf-8')
 }
 
 // transform only the pages, not the partials

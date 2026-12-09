@@ -527,26 +527,31 @@ const showConnectOptions = (callback) => {
     localStorage.getItem('@w3m/wallet_id') ||
     localStorage.getItem('@w3m/connected_connector')
 
+  const renderManualConnect = () => {
+    _print_link("[CONNECT WALLET]", () => connectWallet(callback), "connect_wallet_button", false);
+    _print_inline(' -=- ');
+    _print_link("[CLEAR BROWSER STORAGE]", clearLocalStorage, "clear_browser_storage");
+    hideLoading()
+    _print('')
+  }
+
   if (shouldAutoReconnect && !shouldOpenWalletModal) {
     _print('Reconnecting to your wallet...')
     _print('')
 
     // Automatically trigger connection without showing the connect button
-    try {
-      connectWallet(callback)
-      return // Exit early if auto-reconnection succeeds
-    } catch (error) {
-      _print('Auto-reconnection failed. Please connect manually.')
-      _print('')
-    }
+    Promise.resolve()
+      .then(() => connectWallet(callback))
+      .catch(() => {
+        _print('Auto-reconnection failed. Please connect manually.')
+        _print('')
+        renderManualConnect()
+      })
+    return
   }
 
   // Only show connect button if auto-reconnection wasn't attempted or failed
-  _print_link("[CONNECT WALLET]", () => connectWallet(callback), "connect_wallet_button", false);
-  _print_inline(' -=- ');
-  _print_link("[CLEAR BROWSER STORAGE]", clearLocalStorage, "clear_browser_storage");
-  hideLoading()
-  _print('')
+  renderManualConnect()
 }
 
 function clearLocalStorage() {
@@ -1312,12 +1317,12 @@ const dao_deposit = async (App, DAO, DOLLAR) => {
   const signer = App.provider.getSigner();
   const balance = await DOLLAR.balanceOf(App.YOUR_ADDRESS);
   const allowed = await DOLLAR.allowance(App.YOUR_ADDRESS, DAO.address);
-  if (allowed < balance) {
+  if (allowed.lt(balance)) {
     showLoading();
     const tx = await DOLLAR.connect(signer).approve(DAO.address, ethers.constants.MaxUint256);
     await tx.wait();
   }
-  if (balance > 0) {
+  if (balance.gt(0)) {
     try {
       await DAO.connect(signer).deposit(balance, { gasLimit: 500000 });
       hideLoading();
@@ -1328,7 +1333,7 @@ const dao_deposit = async (App, DAO, DOLLAR) => {
       _print('Something went wrong.');
     }
   } else {
-    alaert(`You have no tokens to deposit!`);
+    alert(`You have no tokens to deposit!`);
   }
 }
 
@@ -1446,31 +1451,29 @@ const chefContract_stake = async function (chefAbi, chefAddress, poolIndex, stak
 
   let allow = Promise.resolve()
 
-  if (allowedTokens / 1e18 < currentTokens / 1e18) {
+  if (allowedTokens.lt(currentTokens)) {
     showLoading()
     allow = STAKING_TOKEN.approve(chefAddress, ethers.constants.MaxUint256)
       .then(function (t) {
         return App.provider.waitForTransaction(t.hash)
       })
-      .catch(function () {
+      .catch(function (err) {
         hideLoading()
         alert('Try resetting your approval to 0 first')
+        throw err
       })
   }
 
-  if (currentTokens / 1e18 > 0) {
+  if (currentTokens.gt(0)) {
     showLoading()
     allow
-      .then(async function () {
-        CHEF_CONTRACT.deposit(poolIndex, currentTokens, { gasLimit: 500000 })
+      .then(function () {
+        return CHEF_CONTRACT.deposit(poolIndex, currentTokens, { gasLimit: 500000 })
           .then(function (t) {
-            App.provider.waitForTransaction(t.hash).then(function () {
-              hideLoading()
-            })
+            return App.provider.waitForTransaction(t.hash)
           })
-          .catch(function () {
+          .finally(function () {
             hideLoading()
-            _print('Something went wrong.')
           })
       })
       .catch(function () {
@@ -1488,13 +1491,14 @@ const chefContract_unstake = async function (chefAbi, chefAddress, poolIndex, Ap
 
   const currentStakedAmount = (await CHEF_CONTRACT.userInfo(poolIndex, App.YOUR_ADDRESS)).amount
 
-  if (currentStakedAmount / 1e18 > 0) {
+  if (currentStakedAmount.gt(0)) {
     showLoading()
     CHEF_CONTRACT.withdraw(poolIndex, currentStakedAmount, { gasLimit: 500000 })
       .then(function (t) {
         return App.provider.waitForTransaction(t.hash)
       })
-      .catch(function () {
+      .catch(function () {})
+      .finally(function () {
         hideLoading()
       })
   }
@@ -1515,13 +1519,18 @@ const chefContract_claim = async function (chefAbi, chefAddress, poolIndex, App,
         .then(function (t) {
           return App.provider.waitForTransaction(t.hash)
         })
+        .catch(function () {})
+        .finally(function () {
+          hideLoading()
+        })
     }
     else {
       CHEF_CONTRACT.deposit(poolIndex, 0, { gasLimit: 500000 })
         .then(function (t) {
           return App.provider.waitForTransaction(t.hash)
         })
-        .catch(function () {
+        .catch(function () {})
+        .finally(function () {
           hideLoading()
         })
     }
@@ -1535,13 +1544,14 @@ const chefContract_emergencyWithdraw = async function (chefAbi, chefAddress, poo
 
   const currentStakedAmount = (await CHEF_CONTRACT.userInfo(poolIndex, App.YOUR_ADDRESS)).amount
 
-  if (currentStakedAmount > 0) {
+  if (currentStakedAmount.gt(0)) {
     showLoading()
     CHEF_CONTRACT.emergencyWithdraw(poolIndex, { gasLimit: 500000 })
       .then(function (t) {
         return App.provider.waitForTransaction(t.hash)
       })
-      .catch(function () {
+      .catch(function () {})
+      .finally(function () {
         hideLoading()
       })
   }
@@ -3823,7 +3833,7 @@ function getUniPrices(tokens, prices, pool, chain = "eth") {
                                                                                                                                                                             ] :
                                                                                                                                                                               pool.symbol.includes("ELP") ? [
                                                                                                                                                                                 `https://app.elk.finance/#/add/${t0address}/${t1address}`,
-                                                                                                                                                                                `hhttps://app.elk.finance/#/remove/${t0address}/${t1address}`,
+                                                                                                                                                                                `https://app.elk.finance/#/remove/${t0address}/${t1address}`,
                                                                                                                                                                                 `https://app.elk.finance/#/swap?inputCurrency=${t0address}&outputCurrency=${t1address}`
                                                                                                                                                                               ] :
                                                                                                                                                                                 pool.symbol.includes("DLP") ? [
@@ -4410,7 +4420,7 @@ function getErc20Prices(prices, pool, chain = "eth") {
       poolUrl = `https://www.oklink.com/en/ethw/address/${pool.address}`;
       break;
     case "klaytn":
-      poolUrl = `hhttps://scope.klaytn.com/account/${pool.address}`;
+      poolUrl = `https://scope.klaytn.com/account/${pool.address}`;
       break;
     case "kcc":
       poolUrl = `https://explorer.kcc.io/en/address/${pool.address}`;
@@ -4649,7 +4659,7 @@ function getCurvePrices(prices, pool, chain) {
     }
     price = getPoolPrices(pool.token.tokens, prices, pool.token, chain).price * pool.virtualPrice;
   }
-  if (getParameterCaseInsensitive(prices, pool.address)?.usd ?? 0 == 0) {
+  if ((getParameterCaseInsensitive(prices, pool.address)?.usd ?? 0) == 0) {
     prices[pool.address] = { usd: price };
   }
   var tvl = pool.totalSupply * price / 10 ** pool.decimals;
@@ -4684,13 +4694,13 @@ function getCurvePrices(prices, pool, chain) {
 function getTriCryptoPrices(prices, pool, chain) {
   let tvl = 0;
   for (let i = 0; i < pool.coins.length; i++) {
-    const price = (getParameterCaseInsensitive(prices, pool.coins[i].address).usd);
-    if (getParameterCaseInsensitive(prices, pool.address)?.usd ?? 0 == 0) {
-      prices[pool.address] = { usd: price };
-    }
-    tvl += pool.coins[i].balance * price;
+    const coinPrice = (getParameterCaseInsensitive(prices, pool.coins[i].address)?.usd);
+    tvl += pool.coins[i].balance * coinPrice;
   }
   const price = tvl / (pool.totalSupply / 10 ** pool.decimals);
+  if ((getParameterCaseInsensitive(prices, pool.address)?.usd ?? 0) == 0) {
+    prices[pool.address] = { usd: price };
+  }
   const staked_tvl = pool.staked * price;
   const poolUrl = getChainExplorerUrl(chain, pool.address);
   const name = `<a href='${poolUrl}' target='_blank'>${pool.symbol}</a>`;
@@ -4821,7 +4831,7 @@ async function getPoolInfo(app, chefContract, chefAddress, poolIndex, pendingRew
     userLPStaked = userInfo.stakedLPAmount / 10 ** poolToken.decimals
   }
   return {
-    address: poolInfo.lpToken ?? poolInfo.stakingToken,
+    address: poolInfo.lpToken ?? poolInfo.token ?? poolInfo.stakingToken,
     allocPoints: poolInfo.allocPoint ?? 1,
     poolToken: poolToken,
     userStaked: staked,
@@ -5341,7 +5351,7 @@ async function printSynthetixPool(App, info, chain = "eth", customURLs) {
       _print(`<a target="_blank" href="https://evm.explorer.canto.io/address/${info.stakingAddress}#code">CANTO Scan</a>`);
       break;
     case "moonriver":
-      _print(`<a target="_blank" https://moonriver.moonscan.io/address/${info.stakingAddress}#code">Moonriver Explorer</a>`);
+      _print(`<a target="_blank" href="https://moonriver.moonscan.io/address/${info.stakingAddress}#code">Moonriver Explorer</a>`);
       break;
     case "moonbeam":
       _print(`<a target="_blank" href="https://moonscan.io/address/${info.stakingAddress}#code">Moonbeam Scan</a>`);
