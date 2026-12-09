@@ -84,14 +84,13 @@ async function main() {
   const pharaos_pools_ = await App.ethcallProvider.all(calls)
   const pharaos_pools = pharaos_pools_.map(a => a.toLowerCase())
 
-  const pools_response = await $.ajax({ url: 'https://api.vfat.io/v4/farms?chainId=43114', type: 'GET' })
-  const vfat_pools = pools_response.map(d => d.pool.address.toLowerCase())
+  const vfat_pools = new Set(await $.ajax({ url: 'https://api.vfat.io/v4/farms/pool-addresses?chainId=43114', type: 'GET' }))
 
   let missing_pools = [],
     missingTokens = []
 
   for (const pharaos_pool of pharaos_pools) {
-    const is_in_list = vfat_pools.includes(pharaos_pool)
+    const is_in_list = vfat_pools.has(pharaos_pool)
     if (!is_in_list) {
       missing_pools.push(pharaos_pool)
     }
