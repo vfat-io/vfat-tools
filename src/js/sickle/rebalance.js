@@ -23,14 +23,20 @@ export async function rebalance(poolData, nftId, currentTickLower, currentTickUp
     
     // Initialize wallet and provider
     const { walletAddress, provider, chainId } = await initializeWalletProvider(false)
-    const tickSpacing = poolData.tickSpacing || 1
+    const tickSpacing = Number(poolData?.tickSpacing || 1)
+    const lowerTick = Number(currentTickLower)
+    const upperTick = Number(currentTickUpper)
+    const poolTick = Number(currentTick)
+    if (!Number.isInteger(tickSpacing) || tickSpacing <= 0 || !Number.isFinite(lowerTick) || !Number.isFinite(upperTick) || !Number.isFinite(poolTick) || upperTick <= lowerTick) {
+      throw new Error('Position tick bounds are unavailable for rebalance.')
+    }
 
     // Calculate the actual position width (distance between bounds)
-    const positionWidthTicks = currentTickUpper - currentTickLower
+    const positionWidthTicks = upperTick - lowerTick
     const positionWidthPercent = positionWidthTicks * 0.01
     
     // Check if position is in range
-    const isInRange = currentTick >= currentTickLower && currentTick < currentTickUpper
+    const isInRange = poolTick >= lowerTick && poolTick < upperTick
     const rangeStatus = isInRange ? '✅ In Range' : '⚠️ Out of Range'
     
     // Calculate margin ratio based on vfat.io's nftTickBounds logic
@@ -40,8 +46,8 @@ export async function rebalance(poolData, nftId, currentTickLower, currentTickUp
     
     if (isInRange) {
       // Position is in range: calculate from current tick position
-      tickSpacesBelow = Math.floor((currentTick - currentTickLower) / tickSpacing)
-      tickSpacesAbove = Math.ceil((currentTickUpper - currentTick) / tickSpacing)
+      tickSpacesBelow = Math.floor((poolTick - lowerTick) / tickSpacing)
+      tickSpacesAbove = Math.ceil((upperTick - poolTick) / tickSpacing)
       
     } else {
       // Position is out of range: use symmetric distribution

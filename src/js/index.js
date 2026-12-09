@@ -47,7 +47,7 @@ window.NETWORKS = NETWORKS
 window.store = store
 
 // Attach protocol-level helpers for non-module chain scripts.
-if (document.location.search === '?api=true') {
+if (new URLSearchParams(document.location.search).get('api') === 'true') {
   window.Sickle = {
     sdk: Sickle.sickle,
     ...Sickle,
@@ -93,16 +93,17 @@ window.getAppKit = function() {
   }
 
   try {
-    appKitInstance = createAppKitInstance()
-    window.appKit = appKitInstance
-
-    if (appKitInstance) {
-      initializeSubscribers(appKitInstance)
+    const instance = createAppKitInstance()
+    if (instance) {
+      initializeSubscribers(instance)
     }
+    appKitInstance = instance
+    window.appKit = instance
 
     return appKitInstance
   } catch (error) {
     console.error('Failed to initialize AppKit in index.js:', error)
+    appKitInstance = null
     window.appKit = null
     return null
   }
