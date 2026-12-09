@@ -227,6 +227,8 @@ test('views and partials avoid duplicate modals, broken script refs, and 404 vfa
 
   const notFound = fs.readFileSync(path.join(rootDir, 'src/views/pages/404.ejs'), 'utf8')
   assert.ok(!notFound.includes('homepage'), '404.ejs must not reference nonexistent homepage script')
+  assert.ok(notFound.includes('partials}/quick'), '404.ejs must include quick modal inside <body>')
+  assert.ok(notFound.indexOf('partials}/quick') > notFound.indexOf('<body>'), '404.ejs quick modal must be inside <body>')
 
   const coconut = fs.readFileSync(path.join(rootDir, 'src/views/pages/polygon/coconutfinance/index.ejs'), 'utf8')
   assert.ok(coconut.includes("'matic_coconutfinance'"))

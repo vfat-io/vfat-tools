@@ -17,7 +17,7 @@ const {
   GOOGLE_ANALYTICS_ID
 } = pkg;
 
-import transformFiles from './transform-files.js'
+import transformFiles from './transform-files.mjs'
 
 // filenameMap used in views/partials with if statements to check if it exists
 let filenameMap

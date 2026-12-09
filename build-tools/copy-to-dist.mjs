@@ -1,7 +1,7 @@
 import {resolve} from 'path'
 import fs from 'fs'
 
-import transformFiles from './transform-files.js'
+import transformFiles from './transform-files.mjs'
 
 import pkg from "../globals.js";
 const {Dir} = pkg;
