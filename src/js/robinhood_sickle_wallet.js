@@ -742,7 +742,8 @@ import createErc20Sweep from './sickle_erc20_sweep'
     try {
       await state.wallet.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: chain.id }] })
     } catch (error) {
-      if (error.code !== 4902) throw error
+      const code = error && (error.code !== undefined ? error.code : error.data && error.data.originalError && error.data.originalError.code)
+      if (code !== 4902) throw error
       await state.wallet.request({
         method: 'wallet_addEthereumChain',
         params: [{
@@ -764,8 +765,8 @@ import createErc20Sweep from './sickle_erc20_sweep'
     setLoading('Waiting for wallet confirmation…')
     const hash = await state.wallet.request({ method: 'eth_sendTransaction', params: [transaction] })
     setLoading('Waiting for transaction…')
-    const receipt = await state.rpc.waitForTransaction(hash)
-    if (!receipt || receipt.status !== 1) throw new Error('Transaction failed.')
+    const receipt = await state.rpc.waitForTransaction(hash, 1, 180000)
+    if (!receipt || Number(receipt.status) !== 1) throw new Error('Transaction failed.')
     setStatus(pendingMessage + ': ' + hash.slice(0, 10) + '…', 'success')
     await refreshWallet()
   }

@@ -1,6 +1,6 @@
 /* Aero pools across FactoryRegistry deployments: V2 and CL discovery, onchain prices, EIP-1193. */
 const { ethers } = require('ethers')
-import { resolveAeroRewardToken, clRewards } from './aero_rewards.mjs'
+import { resolveAeroRewardToken, clRewards, encodeClaimEmissions } from './aero_rewards.mjs'
 import { getSickleChain } from './sickle/chains.js'
 
 document.addEventListener('DOMContentLoaded', function () { AeroPage.start().catch(AeroPage.fatal) })
@@ -222,7 +222,7 @@ const AeroPage = (function () {
   const bipsText = bips => (bips / 100).toFixed(2).replace(/0+$/, '').replace(/\.$/, '') + '%'
   const e = (tag, options) => { const node = document.createElement(tag); const o = options || {}; if (o.text !== undefined) node.textContent = o.text; if (o.className) node.className = o.className; if (o.id) node.id = o.id; if (o.type) node.type = o.type; if (o.disabled) node.disabled = true; return node }
   const append = (parent, ...children) => { children.forEach(child => parent.appendChild(child)); return parent }
-  const button = (label, fn, disabled) => { const node = e('button', { type: 'button', text: '[ ' + label + ' ]', className: 'aero-action', disabled: disabled || state.sending }); node.addEventListener('click', function () { Promise.resolve(fn()).catch(error => setStatus(errText(error), 'error')) }); return node }
+  const button = (label, fn, disabled, attrs) => { const node = e('button', { type: 'button', text: '[ ' + label + ' ]', className: 'aero-action', disabled: disabled || state.sending }); if (attrs) Object.keys(attrs).forEach(key => { node.dataset[key] = String(attrs[key]) }); node.addEventListener('click', function () { Promise.resolve().then(fn).catch(error => setStatus(errText(error), 'error')) }); return node }
   const pause = delay => new Promise(resolve => window.setTimeout(resolve, delay))
   const isAddress = value => { try { return ethers.utils.isAddress(value) } catch (_) { return false } }
   const asAddress = value => { try { return value && isAddress(value) && lower(value) !== zeroAddress ? ethers.utils.getAddress(value) : null } catch (_) { return null } }
@@ -262,14 +262,14 @@ const AeroPage = (function () {
       try {
         const body = calls.map((call, index) => ({ jsonrpc: '2.0', id: index + 1, method: call.method, params: call.params }))
         let response
-        try { response = await window.fetch(currentRpc(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body.length === 1 ? body[0] : body), signal: controller.signal }) } catch (error) { if (error && error.name !== 'AbortError') error.transport = true; throw error }
+        try { response = await window.fetch(currentRpc(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body.length === 1 ? body[0] : body), signal: controller.signal }) } catch (error) { if (error) error.transport = true; throw error }
         const text = await response.text(); let values = null; try { values = JSON.parse(text) } catch (_) {}
         if (values && !Array.isArray(values)) values = [values]
-        if (response.status === 429) throw new Error('RPC rate limit.')
+        if (response.status === 429) { const error = new Error('RPC rate limit.'); error.transport = rpcEndpoints.length > 1; throw error }
         if (!response.ok || !values) throw unreachableError()
         const map = new Map(values.map(value => [value.id, value]))
         const results = body.map(value => map.get(value.id) || { error: { message: 'Missing RPC response.' } })
-        if (results.some(value => value.error && (value.error.code === -32005 || /rate limit/i.test(value.error.message || '')))) throw new Error('RPC rate limit.')
+        if (results.some(value => value.error && (value.error.code === -32005 || /rate limit/i.test(value.error.message || '')))) { const error = new Error('RPC rate limit.'); error.transport = rpcEndpoints.length > 1; throw error }
         return results
       } catch (error) { lastError = error; if (isTransport(error)) nextRpc(); if (attempt + 1 < attempts) await pause(Math.min(8000, 400 * (2 ** attempt))) } finally { window.clearTimeout(timer) }
     }
@@ -450,13 +450,14 @@ const AeroPage = (function () {
 
   async function hydratePools () {
     const calls = []
-    state.pools.forEach(function (pool) {
+    const queriedKinds = state.pools.map(pool => pool.kind === 'cl')
+    state.pools.forEach(function (pool, index) {
       calls.push(
         { target: pool.address, iface: v2Pool, method: 'token0', fallback: null },
         { target: pool.address, iface: v2Pool, method: 'token1', fallback: null },
         { target: pool.address, iface: v2Pool, method: 'POOL_TYPE', fallback: null }
       )
-      if (pool.kind === 'cl') {
+      if (queriedKinds[index]) {
         calls.push(
           { target: pool.address, iface: clPool, method: 'tickSpacing', fallback: null },
           { target: pool.address, iface: clPool, method: 'fee', fallback: null },
@@ -473,14 +474,17 @@ const AeroPage = (function () {
     })
     const values = await batch(calls)
     let cursor = 0
-    state.pools.forEach(function (pool) {
+    const reclassified = []
+    state.pools.forEach(function (pool, index) {
       pool.token0 = asAddress(values[cursor++]); pool.token1 = asAddress(values[cursor++])
-      const label = values[cursor++] ? bytesText(values[cursor - 1]) : ''
+      const rawType = values[cursor++]
+      const label = rawType ? bytesText(rawType) : ''
       if (label.indexOf('CL') === 0) pool.kind = 'cl'
       if (label.indexOf('V2') === 0) pool.kind = 'v2'
       if (label.indexOf('STABLE') >= 0) pool.stable = true
       else if (label.indexOf('VOLATILE') >= 0) pool.stable = false
-      if (pool.kind === 'cl') {
+      const queriedCl = queriedKinds[index]
+      if (queriedCl) {
         const spacing = values[cursor++]; const fee = values[cursor++]; pool.slot0 = values[cursor++]; pool.liquidity = values[cursor++] || ethers.constants.Zero; pool.stakedLiquidity = values[cursor++] || ethers.constants.Zero
         pool.tickSpacing = spacing == null ? null : Number(spacing)
         pool.swapFee = fee == null ? null : Number(fee)
@@ -490,7 +494,41 @@ const AeroPage = (function () {
         pool.reserve1 = reserves ? reserves[1] : ethers.constants.Zero
         pool.totalSupply = values[cursor++] || ethers.constants.Zero
       }
+      if ((pool.kind === 'cl') !== queriedCl) reclassified.push(pool)
     })
+    if (reclassified.length) {
+      const fixCalls = []
+      reclassified.forEach(function (pool) {
+        if (pool.kind === 'cl') {
+          fixCalls.push(
+            { target: pool.address, iface: clPool, method: 'tickSpacing', fallback: null },
+            { target: pool.address, iface: clPool, method: 'fee', fallback: null },
+            { target: pool.address, iface: clPool, method: 'slot0', fallback: null, whole: true },
+            { target: pool.address, iface: clPool, method: 'liquidity', fallback: null },
+            { target: pool.address, iface: clPool, method: 'stakedLiquidity', fallback: null }
+          )
+        } else {
+          fixCalls.push(
+            { target: pool.address, iface: v2Pool, method: 'getReserves', fallback: null, whole: true },
+            { target: pool.address, iface: v2Pool, method: 'totalSupply', fallback: null }
+          )
+        }
+      })
+      const fixed = await batch(fixCalls)
+      let fixCursor = 0
+      reclassified.forEach(function (pool) {
+        if (pool.kind === 'cl') {
+          const spacing = fixed[fixCursor++]; const fee = fixed[fixCursor++]; pool.slot0 = fixed[fixCursor++]; pool.liquidity = fixed[fixCursor++] || ethers.constants.Zero; pool.stakedLiquidity = fixed[fixCursor++] || ethers.constants.Zero
+          pool.tickSpacing = spacing == null ? null : Number(spacing)
+          pool.swapFee = fee == null ? null : Number(fee)
+        } else {
+          const reserves = fixed[fixCursor++]
+          pool.reserve0 = reserves ? reserves[0] : ethers.constants.Zero
+          pool.reserve1 = reserves ? reserves[1] : ethers.constants.Zero
+          pool.totalSupply = fixed[fixCursor++] || ethers.constants.Zero
+        }
+      })
+    }
     const tokenList = []
     state.pools.forEach(function (pool) { if (pool.token0) tokenList.push(pool.token0); if (pool.token1) tokenList.push(pool.token1) })
     if (state.rewardToken) tokenList.push(state.rewardToken)
@@ -520,9 +558,7 @@ const AeroPage = (function () {
     const gaugeCalls = []
     state.pools.forEach(function (pool) {
       if (!pool.gauge) return
-      gaugeCalls.push({ pool, supply: pool.kind === 'v2', call: pool.kind === 'v2'
-        ? { target: pool.gauge, iface: gaugeAbi, method: 'totalSupply', fallback: null }
-        : { target: pool.address, iface: clPool, method: 'stakedLiquidity', fallback: null } })
+      if (pool.kind === 'v2') gaugeCalls.push({ pool, supply: true, call: { target: pool.gauge, iface: gaugeAbi, method: 'totalSupply', fallback: null } })
       gaugeCalls.push({ pool, share: true, call: { target: pool.gauge, iface: gaugeAbi, method: 'lastCumulativeRewardShare', fallback: null } })
       if (state.voter) gaugeCalls.push({ pool, projected: true, call: { target: state.voter, iface: voterAbi, method: 'projectedCumulativeRewardShare', args: [pool.gauge], fallback: null } }, { pool, settled: true, call: { target: state.voter, iface: voterAbi, method: 'gaugeStates', args: [pool.gauge], fallback: null, whole: true } })
     })
@@ -530,7 +566,6 @@ const AeroPage = (function () {
     gaugeCalls.forEach(function (item, index) {
       const value = gaugeRows[index]
       if (item.supply && item.pool.kind === 'v2') item.pool.gaugeSupply = value || ethers.constants.Zero
-      if (item.supply && item.pool.kind === 'cl' && value) item.pool.stakedLiquidity = value
       if (item.share) item.pool.lastShare = value
       if (item.projected) item.pool.projectedShare = value
       if (item.settled && value) item.pool.lastSettlement = Number(value.lastSettlement != null ? value.lastSettlement : value[2])
@@ -838,7 +873,7 @@ const AeroPage = (function () {
       }
       if (position.deferred || position.claimOnly) {
         if (position.kind === 'v2') actions.appendChild(button('claim fees', function () { return sendTx(pool.address, v2Pool.encodeFunctionData('claimFees', [state.account]), 'Claim fees') }, (!position.fees0 || position.fees0.isZero()) && (!position.fees1 || position.fees1.isZero())))
-        if (pool.gauge) actions.appendChild(button('claim', function () { return sendGauge(pool.gauge, gaugeAbi.encodeFunctionData('claimEmissions', [state.account, state.account]), 'Claim') }, !position.earned || position.earned.isZero()))
+        if (pool.gauge) actions.appendChild(button('claim', function () { return sendGauge(pool.gauge, encodeClaimEmissions(position, state.account, gaugeAbi), 'Claim') }, !position.earned || position.earned.isZero()))
         if (position.claimOnly) actions.appendChild(button('exit', function () { return exitPosition(position) }))
         row.appendChild(actions); body.appendChild(row); return
       }
@@ -853,7 +888,7 @@ const AeroPage = (function () {
         actions.appendChild(button('unstake', function () { return sendGauge(pool.gauge, gaugeAbi.encodeFunctionData('withdraw', [position.staked]), 'Unstake') }, !position.staked || position.staked.isZero()))
         actions.appendChild(button('claim fees', function () { return sendTx(pool.address, v2Pool.encodeFunctionData('claimFees', [state.account]), 'Claim fees') }, (!position.fees0 || position.fees0.isZero()) && (!position.fees1 || position.fees1.isZero())))
       }
-      if (pool.gauge) actions.appendChild(button('claim', function () { return sendGauge(pool.gauge, gaugeAbi.encodeFunctionData('claimEmissions', [state.account, state.account]), 'Claim') }, !position.earned || position.earned.isZero()))
+      if (pool.gauge) actions.appendChild(button('claim', function () { return sendGauge(pool.gauge, encodeClaimEmissions(position, state.account, gaugeAbi), 'Claim') }, !position.earned || position.earned.isZero()))
       actions.appendChild(button('exit', function () { return exitPosition(position) }))
       row.appendChild(actions); body.appendChild(row)
     })
@@ -874,7 +909,7 @@ const AeroPage = (function () {
   function slippageBps (action) { const value = Number(action.slippage); if (!Number.isFinite(value) || value < 0 || value > 50) throw new Error('Enter slippage between 0 and 50.'); return Math.round(value * 100) }
   function applySlippage (amount, bps) { return amount.mul(10000 - bps).div(10000) }
   function dialogField (host, label, key, value, onInput) { const row = e('div', { className: 'aero-input' }); const input = e('input'); input.type = 'text'; input.inputMode = 'decimal'; input.autocomplete = 'off'; input.value = value || ''; input.dataset.key = key; input.addEventListener('input', function () { if (!state.action) return; state.action[key] = input.value; if (onInput) onInput(input.value); refreshApprovals() }); append(row, e('label', { text: label }), input); host.appendChild(row); return input }
-  function dialogButtonRow (host, buttons) { const row = e('div', { className: 'aero-dialog-actions' }); buttons.forEach(item => row.appendChild(button(item[0], item[1], item[2]))); host.appendChild(row) }
+  function dialogButtonRow (host, buttons) { const row = e('div', { className: 'aero-dialog-actions' }); buttons.forEach(item => row.appendChild(button(item[0], item[1], item[2], item[3]))); host.appendChild(row) }
   function showDialog () { const dialog = byId('aero-action-dialog'); if (dialog && !dialog.open) dialog.showModal() }
   function closeDialog () { const dialog = byId('aero-action-dialog'); if (dialog && dialog.open) dialog.close(); state.action = null; state.actionInfo = null }
   function setInput (key, value) { const node = document.querySelector('#aero-action-content input[data-key="' + key + '"]'); if (node) node.value = value }
@@ -944,7 +979,7 @@ const AeroPage = (function () {
   async function loadActionInfo () {
     if (!state.action || !state.account || !correctChain()) { state.actionInfo = null; renderAction(); return }
     const pool = state.action.pool
-    const spender = pool.kind === 'cl' ? pool.manager : null
+    const spender = pool.kind === 'cl' ? ((state.action.position && state.action.position.manager) || pool.manager) : null
     if (!spender) { state.actionInfo = {}; renderAction(); return }
     const values = await batch([
       { target: pool.token0, iface: erc20, method: 'balanceOf', args: [state.account], fallback: null },
@@ -963,8 +998,8 @@ const AeroPage = (function () {
     node.textContent = validRange(action) ? 'RANGE : ' + formatNum(tickPrice(pool, Number(action.tickLower))) + ' — ' + formatNum(tickPrice(pool, Number(action.tickUpper))) + ' ' + t1.symbol + '/' + t0.symbol : 'Ticks must be multiples of ' + pool.tickSpacing + '.'
   }
 
-  function planAction () {
-    const action = state.action; const pool = action.pool; const t0 = token(pool.token0); const t1 = token(pool.token1); const bps = slippageBps(action)
+  function planAction (targetAction) {
+    const action = targetAction || state.action; const pool = action.pool; const t0 = token(pool.token0); const t1 = token(pool.token1); const bps = slippageBps(action)
     if (action.kind === 'decrease') {
       const pct = Number(action.percent); if (!(pct > 0 && pct <= 100)) throw new Error('Enter remove % between 0 and 100.')
       const liquidity = pct === 100 ? action.position.liquidity : action.position.liquidity.mul(Math.round(pct * 100)).div(10000)
@@ -1015,7 +1050,7 @@ const AeroPage = (function () {
       else if (action.kind === 'increase') host.appendChild(e('p', { text: 'RANGE : ' + formatNum(tickPrice(pool, action.position.tickLower)) + ' — ' + formatNum(tickPrice(pool, action.position.tickUpper)) + ' ' + t1.symbol + '/' + t0.symbol }))
       dialogField(host, t0.symbol, 'amount0', action.amount0, function () { pairCl(0) }); dialogField(host, t1.symbol, 'amount1', action.amount1, function () { pairCl(1) }); dialogField(host, 'Slippage %', 'slippage', action.slippage, renderPreview)
       host.appendChild(e('p', { id: 'aero-preview' })); renderPreview()
-      dialogButtonRow(host, [['approve ' + t0.symbol, function () { return approveToken(0) }, !approvalNeed(0)], ['approve ' + t1.symbol, function () { return approveToken(1) }, !approvalNeed(1)], ['add', submitAction]])
+      dialogButtonRow(host, [['approve ' + t0.symbol, function () { return approveToken(0) }, !approvalNeed(0), { approveSide: '0' }], ['approve ' + t1.symbol, function () { return approveToken(1) }, !approvalNeed(1), { approveSide: '1' }], ['add', submitAction]])
     }
     if (active) { const node = host.querySelector('input[data-key="' + active + '"]'); if (node) { node.focus(); try { node.setSelectionRange(node.value.length, node.value.length) } catch (_) {} } }
   }
@@ -1058,21 +1093,20 @@ const AeroPage = (function () {
   function refreshApprovals () {
     const row = document.querySelector('#aero-action-content .aero-dialog-actions')
     if (!row || !state.action || state.action.pool.kind !== 'cl') return
-    const pool = state.action.pool
-    const labels = ['[ approve ' + token(pool.token0).symbol + ' ]', '[ approve ' + token(pool.token1).symbol + ' ]']
-    row.querySelectorAll('button').forEach(function (node) {
-      const index = labels.indexOf(node.textContent || '')
-      if (index >= 0) node.disabled = Boolean(state.sending) || !approvalNeed(index)
+    row.querySelectorAll('button[data-approve-side]').forEach(function (node) {
+      const side = Number(node.dataset.approveSide)
+      if (side === 0 || side === 1) node.disabled = Boolean(state.sending) || !approvalNeed(side)
     })
   }
 
   async function approveToken (side) {
-    requireWallet(); const plan = planAction(); const pool = state.action.pool
-    if (pool.kind !== 'cl' || !pool.manager) throw new Error('Approval unavailable.')
+    requireWallet(); const plan = planAction(); const action = state.action; const pool = action.pool
+    const spender = pool.kind === 'cl' ? writeManager(action) : null
+    if (!spender) throw new Error('Approval unavailable.')
     const tokenAddress = side === 0 ? pool.token0 : pool.token1
     const amount = side === 0 ? plan.amount0 : plan.amount1
     state.sending = true; renderAction()
-    try { await send({ to: tokenAddress, data: erc20.encodeFunctionData('approve', [pool.manager, amount]) }, 'Approve ' + token(tokenAddress).symbol); setStatus('Approved ' + token(tokenAddress).symbol + '.', 'success'); await loadActionInfo() } finally { state.sending = false; renderAction() }
+    try { await send({ to: tokenAddress, data: erc20.encodeFunctionData('approve', [spender, amount]) }, 'Approve ' + token(tokenAddress).symbol); setStatus('Approved ' + token(tokenAddress).symbol + '.', 'success'); await loadActionInfo() } finally { state.sending = false; renderAction() }
   }
 
   async function submitAction () {
@@ -1142,34 +1176,61 @@ const AeroPage = (function () {
   async function exitPosition (position) {
     requireWallet(); const pool = position.pool
     state.sending = true; render()
+    let mutated = false
     try {
-      if (position.kind === 'cl' && position.staked) await send({ to: pool.gauge, data: gaugeAbi.encodeFunctionData('withdraw', [position.id]) }, 'Unstake')
-      if (position.kind === 'v2' && position.staked && !position.staked.isZero()) await send({ to: pool.gauge, data: gaugeAbi.encodeFunctionData('withdraw', [position.staked]) }, 'Unstake')
+      if (position.kind === 'cl' && position.staked && pool.gauge) {
+        const nftEarned = (await batch([{ target: pool.gauge, iface: clRewards, method: 'earned', args: [state.account, [position.id]], fallback: ethers.constants.Zero }]))[0] || ethers.constants.Zero
+        if (!nftEarned.isZero()) {
+          await send({ to: pool.gauge, data: clRewards.encodeFunctionData('claimEmissions', [state.account, state.account, [position.id]]) }, 'Claim')
+          mutated = true
+        }
+        await send({ to: pool.gauge, data: gaugeAbi.encodeFunctionData('withdraw', [position.id]) }, 'Unstake')
+        mutated = true
+      }
+      if (position.kind === 'v2' && position.staked && !position.staked.isZero()) {
+        await send({ to: pool.gauge, data: gaugeAbi.encodeFunctionData('withdraw', [position.staked]) }, 'Unstake')
+        mutated = true
+      }
       if (pool.gauge) {
         const earnedNow = (await batch([{ target: pool.gauge, iface: gaugeAbi, method: 'earned', args: [state.account], fallback: ethers.constants.Zero }]))[0] || ethers.constants.Zero
-        if (!earnedNow.isZero()) await send({ to: pool.gauge, data: gaugeAbi.encodeFunctionData('claimEmissions', [state.account, state.account]) }, 'Claim')
+        if (!earnedNow.isZero()) {
+          await send({ to: pool.gauge, data: gaugeAbi.encodeFunctionData('claimEmissions', [state.account, state.account]) }, 'Claim')
+          mutated = true
+        }
       }
-      if (position.deferred) { setStatus('Claimed.', 'success'); await refreshAfterAction(); return }
+      if (position.deferred) { setStatus('Claimed.', 'success'); return }
       if (position.kind === 'cl') {
         const manager = positionManager(position)
         const current = position.staked ? (await batch([{ target: manager, iface: managerAbi, method: 'positions', args: [position.id], fallback: null, whole: true }]))[0] : position
         const liquidity = current && current.liquidity ? current.liquidity : position.liquidity
         if (liquidity && !liquidity.isZero()) {
-          state.action = { kind: 'decrease', pool, position: { id: position.id, manager, liquidity, tickLower: position.tickLower, tickUpper: position.tickUpper }, percent: '100', slippage: '0.5', tickLower: String(position.tickLower), tickUpper: String(position.tickUpper) }
-          const plan = planAction()
+          const decreaseAction = { kind: 'decrease', pool, position: { id: position.id, manager, liquidity, tickLower: position.tickLower, tickUpper: position.tickUpper }, percent: '100', slippage: '0.5', tickLower: String(position.tickLower), tickUpper: String(position.tickUpper) }
+          const plan = planAction(decreaseAction)
           if (plan.min0.isZero() && plan.min1.isZero() && !window.confirm('Minimum is zero. Continue?')) return
           await send(plan.tx, 'Remove')
-        } else await send({ to: manager, data: managerAbi.encodeFunctionData('collect', [[position.id, state.account, maxUint128, maxUint128]]) }, 'Collect')
+          mutated = true
+        } else {
+          await send({ to: manager, data: managerAbi.encodeFunctionData('collect', [[position.id, state.account, maxUint128, maxUint128]]) }, 'Collect')
+          mutated = true
+        }
         await send({ to: manager, data: managerAbi.encodeFunctionData('burn', [position.id]) }, 'Burn')
+        mutated = true
         setStatus('Exited.', 'success')
       } else {
         const fees = (await batch([{ target: pool.address, iface: v2Pool, method: 'pendingFees', args: [state.account], fallback: null, whole: true }]))[0]
-        if (fees && (fees[0].gt(0) || fees[1].gt(0))) await send({ to: pool.address, data: v2Pool.encodeFunctionData('claimFees', [state.account]) }, 'Claim fees')
+        if (fees && (fees[0].gt(0) || fees[1].gt(0))) {
+          await send({ to: pool.address, data: v2Pool.encodeFunctionData('claimFees', [state.account]) }, 'Claim fees')
+          mutated = true
+        }
         const wallet = (await batch([{ target: pool.address, iface: erc20, method: 'balanceOf', args: [state.account], fallback: ethers.constants.Zero }]))[0] || ethers.constants.Zero
         setStatus(wallet.isZero() ? (position.claimOnly ? 'Claimed.' : 'Exited.') : 'LP remains in the wallet.', 'success')
       }
-      await refreshAfterAction()
-    } finally { state.action = null; state.sending = false; render() }
+    } finally {
+      if (mutated) {
+        try { await refreshAfterAction() } catch (refreshError) { console.error(refreshError) }
+      }
+      state.sending = false; render()
+    }
   }
 
   async function loadPositions () {
