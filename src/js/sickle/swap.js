@@ -15,6 +15,7 @@ export const DEFAULT_SLIPPAGE_BPS = 50
 
 // The quote API's default price impact limit (DEFAULT_PRICE_IMPACT_LIMIT_PCT).
 const MAX_PRICE_IMPACT_PCT = 90
+const SWAP_QUOTE_TIMEOUT_MS = 20000
 
 // KyberSwap MetaAggregationRouterV2, the same address on every chain.
 const KYBER_ROUTER = '0x6131b5fae19ea4f9d964eac0408e4408b66337b5'
@@ -54,6 +55,16 @@ export async function quoteSwap({ chainId, tokenIn, tokenOut, amountIn, sender, 
   })
   const quote = await fetchFromProxy(query)
 
+  const hops = []
+  for (const h of quote.hops || []) {
+    if (!h || h.pool == null || h.tokenIn == null || h.swapAmount == null) continue
+    try {
+      hops.push({ pool: String(h.pool).toLowerCase(), tokenIn: String(h.tokenIn).toLowerCase(), swapAmount: BigInt(h.swapAmount) })
+    } catch {
+      // Ignore malformed hop metadata rather than aborting a valid quote.
+    }
+  }
+
   const route = {
     router: String(quote.router).toLowerCase(),
     tokenIn: String(quote.tokenIn).toLowerCase(),
@@ -65,14 +76,15 @@ export async function quoteSwap({ chainId, tokenIn, tokenOut, amountIn, sender, 
     amountOutUsd: quote.amountOutUsd,
     data: quote.data,
     // The pools the route swaps through and how much each takes (to model the price impact on a position's own pool).
-    hops: (quote.hops || []).map(h => ({ pool: String(h.pool).toLowerCase(), tokenIn: String(h.tokenIn).toLowerCase(), swapAmount: BigInt(h.swapAmount) })),
+    hops,
   }
 
+  if (route.amountOut <= 0n) throw Object.assign(new Error('Swap route returned zero output amount'), { code: 'ZERO_OUTPUT' })
   if (route.router !== KYBER_ROUTER) throw new Error(`Swap route uses a router Sickle does not whitelist: ${route.router}`)
   if (route.tokenIn !== tokenIn.toLowerCase() || route.tokenOut !== tokenOut.toLowerCase() || route.amountIn !== BigInt(amountIn)) {
     throw new Error('Swap route does not match the requested swap')
   }
-  if (route.amountInUsd > 0 && route.amountOutUsd !== null
+  if (typeof route.amountInUsd === 'number' && route.amountInUsd > 0 && typeof route.amountOutUsd === 'number' && Number.isFinite(route.amountOutUsd)
     && (route.amountInUsd - route.amountOutUsd) / route.amountInUsd * 100 > MAX_PRICE_IMPACT_PCT) {
     throw new Error(`Swap price impact too high: $${route.amountInUsd} in, $${route.amountOutUsd} out`)
   }
@@ -107,19 +119,26 @@ function proxyBases() {
   return ['/api/swap-quote']
 }
 
-async function fetchFromProxy(query) {
+async function fetchFromProxy(query, timeoutMs = SWAP_QUOTE_TIMEOUT_MS) {
   let lastError
   for (const base of proxyBases()) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
     try {
-      const resp = await fetch(`${base}?${query}`, { headers: { accept: 'application/json' } })
+      const resp = await fetch(`${base}?${query}`, {
+        headers: { accept: 'application/json' },
+        ...(controller ? { signal: controller.signal } : {}),
+      })
       const body = await resp.json().catch(() => null)
       if (resp.ok && body?.data) return body
       // A 4xx/502 answer is the proxy's verdict on this swap; another base would give the same.
-      if (body?.error) throw Object.assign(new Error(`Swap quote failed: ${body.error}`), { final: true })
+      if (body?.error) throw Object.assign(new Error(`Swap quote failed: ${body.error}`), { final: true, code: body.code })
       lastError = new Error(`Swap quote failed (${resp.status})`)
     } catch (e) {
-      if (e.final) throw e
-      lastError = e
+      if (e?.final) throw e
+      lastError = e?.name === 'AbortError' ? new Error('Swap quote request timed out') : e
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
   throw lastError

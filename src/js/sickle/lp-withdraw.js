@@ -82,7 +82,7 @@ Proceed?`
     const receipt = await waitForTransaction(provider, tx)
     
     // Handle receipt and show messages
-    handleTransactionReceipt(receipt, tx, OperationType.WITHDRAW)
+    handleTransactionReceipt(receipt, tx, OperationType.WITHDRAW_TOKEN)
 
   } catch (error) {
     console.error('Withdrawal failed:', error)
@@ -162,7 +162,7 @@ Proceed?`
     const receipt = await waitForTransaction(provider, tx)
     
     // Handle receipt and show messages
-    handleTransactionReceipt(receipt, tx, OperationType.WITHDRAW)
+    handleTransactionReceipt(receipt, tx, OperationType.WITHDRAW_UNDERLYING)
 
   } catch (error) {
     console.error('Withdrawal failed:', error)

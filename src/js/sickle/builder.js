@@ -14,6 +14,7 @@ import { createPublicClient, custom, encodeFunctionData, zeroAddress } from 'vie
 import { NFT_FARM_STRATEGY_ABI, NFT_SETTINGS_REGISTRY_ABI } from './nft-farm-strategy-abi.js'
 import { getSickleChain } from './chains.js'
 import { NATIVE_TOKEN, DEFAULT_SLIPPAGE_BPS, canSwapLocally, quoteSwap, swapParams } from './swap.js'
+import { getSqrtRatioAtTick } from '../uniswap/index.js'
 
 const MAX_UINT128 = (1n << 128n) - 1n
 
@@ -169,10 +170,13 @@ const SICKLE_APPROVED_ABI = [{
  * @returns {boolean}
  */
 export function canBuildLocally(chainId, poolData) {
+  const id = Number(chainId)
   const manager = poolData?.nftManagerAddress?.toLowerCase()
-  if (!getSickleChain(chainId) || !(UNIV3_NFT_MANAGERS[chainId] || []).includes(manager)) return false
+  const pool = poolData?.poolAddress?.toLowerCase()
+  const staking = poolData?.stakingAddress?.toLowerCase()
+  if (!pool || !staking || !getSickleChain(id) || !(UNIV3_NFT_MANAGERS[id] || []).includes(manager)) return false
   // Unstaked NFTs: pages pass the pool as the staking address. Gauges and MasterChefs are other families.
-  return poolData.stakingAddress?.toLowerCase() === poolData.poolAddress?.toLowerCase()
+  return staking === pool
     && (poolData.pid === undefined || poolData.pid === null)
 }
 
@@ -276,7 +280,7 @@ export async function buildExitToToken({ chainId, poolData, nftId, provider, tok
   const out = tokenOut.toLowerCase()
   const fees = await uncollectedFees(ctx)
   const [harvestParams, sqrtPriceX96] = await Promise.all([
-    planHarvest(ctx, fees, out, slippageBps),
+    planHarvest(ctx, fees, out, slippageBps, { keepOnError: true }),
     ctx.client.readContract({ address: ctx.pool, abi: UNIV3_POOL_ABI, functionName: 'slot0' }).then(s => s[0]),
   ])
 
@@ -287,7 +291,13 @@ export async function buildExitToToken({ chainId, poolData, nftId, provider, tok
     return { withdraw, data: callData(ctx, 'exit', [nftPosition(ctx), harvestParams, withdraw.params, sweepTokens]) }
   }
 
-  if (ctx.tickUpper - ctx.tickLower === 1) return (await build(ONE_TICK_SWAP_INPUT_SCALE_BPS)).data
+  if (ctx.tickUpper - ctx.tickLower === 1) {
+    const oneTick = await build(ONE_TICK_SWAP_INPUT_SCALE_BPS)
+    if (!account || oneTick.withdraw.params.zap.swaps.length === 0 || await succeeds(ctx, account, oneTick.data)) {
+      return oneTick.data
+    }
+    throw new Error('Exit simulation failed for 1-tick position; not sending.')
+  }
 
   const primary = await build()
   if (!account || primary.withdraw.params.zap.swaps.length === 0 || await succeeds(ctx, account, primary.data)) return primary.data
@@ -368,8 +378,8 @@ export async function buildRebalance({ chainId, poolData, nftId, provider, minPr
   const sweepTokens = transferable(ctx, ctx.tokens)
   const common = { pool: ctx.pool, position: nftPosition(ctx), harvest: harvestParams, withdraw }
 
-  const build = async swapInputScaleBps => {
-    const zap = await planZapIn(ctx, state, withdrawOut, target.tickLower, target.tickUpper, slippageBps, addSlippagePct, swapInputScaleBps)
+  const build = async (swapInputScaleBps, baseSwapAmount) => {
+    const zap = await planZapIn(ctx, state, withdrawOut, target.tickLower, target.tickUpper, slippageBps, addSlippagePct, swapInputScaleBps, baseSwapAmount)
     const increase = { tokensIn: [], amountsIn: [], zap: zapInParams(ctx, zap, 0n, target.tickLower, target.tickUpper), extraData: '0x' }
     const data = !settings.useMove
       ? callData(ctx, 'rebalance', [{ ...common, increase }, sweepTokens])
@@ -381,9 +391,10 @@ export async function buildRebalance({ chainId, poolData, nftId, provider, minPr
   const primary = await build()
   if (!account || primary.zap.routes.length === 0 || await succeeds(ctx, account, primary.data)) return primary.data
 
+  const baseSwapAmount = primary.zap.routes[0]?.amountIn
   for (const scale of SWAP_INPUT_RETRY_SCALES_BPS) {
     console.log(`Rebalance simulation failed; retrying with swap inputs at ${scale / 100}%`)
-    const candidate = await build(scale)
+    const candidate = await build(scale, baseSwapAmount)
     if (await succeeds(ctx, account, candidate.data)) return candidate.data
   }
   throw new Error('Rebalance simulation failed at every swap size; not sending.')
@@ -391,7 +402,7 @@ export async function buildRebalance({ chainId, poolData, nftId, provider, minPr
 
 // NftHarvest for a claim to `out`: claims in `out`, non-transferrable or worth < $0.10 are kept
 // as-is, the rest are swapped. Ported from the quote API's planHarvest / buildHarvestRoute.
-async function planHarvest(ctx, fees, out, slippageBps) {
+export async function planHarvest(ctx, fees, out, slippageBps, { keepOnError = false } = {}) {
   const wrappedOut = wrapped(ctx, out)
   const sickle = await holder(ctx)
   const blocked = (ctx.chain.nonTransferrableTokens || []).map(t => t.toLowerCase())
@@ -399,9 +410,16 @@ async function planHarvest(ctx, fees, out, slippageBps) {
 
   const planned = await Promise.all(claims.map(async claim => {
     if (sameToken(ctx, claim.token, wrappedOut) || blocked.includes(claim.token)) return { keep: claim }
-    const route = await quoteSwap({ chainId: ctx.chainId, tokenIn: claim.token, tokenOut: wrappedOut, amountIn: claim.amount, sender: sickle, slippageBps })
-    const tiny = route.amountInUsd > 0 && route.amountInUsd < MIN_HARVEST_SWAP_VALUE_USD
-    return tiny ? { keep: claim } : { route }
+    try {
+      const route = await quoteSwap({ chainId: ctx.chainId, tokenIn: claim.token, tokenOut: wrappedOut, amountIn: claim.amount, sender: sickle, slippageBps })
+      const tiny = typeof route.amountInUsd === 'number' && Number.isFinite(route.amountInUsd) && route.amountInUsd < MIN_HARVEST_SWAP_VALUE_USD
+      return tiny ? { keep: claim } : { route }
+    } catch (error) {
+      const zeroOutput = error?.code === 'ZERO_OUTPUT' || /zero output amount/i.test(error?.message || '')
+      if (!keepOnError && !zeroOutput) throw error
+      console.warn(`Keeping unswapped harvest token ${claim.token} after quote failure:`, error?.message || error)
+      return { keep: claim }
+    }
   }))
   const routes = planned.filter(p => p.route).map(p => p.route)
 
@@ -481,16 +499,22 @@ async function poolState(ctx) {
 // The range the quote API mints on a rebalance (FarmStrategy.newNftPositionInfo): the margins in percent
 // (0.01% per tick of spacing 1) are rounded up to whole tick spacings around the current tick rounded
 // down to the spacing, with the upper tick one extra spacing above it.
-function targetRange(state, minPricePercentage, maxPricePercentage) {
-  const { tick, tickSpacing } = state
+export function targetRange(state, minPricePercentage, maxPricePercentage) {
+  const tick = Number(state?.tick)
+  const tickSpacing = Number(state?.tickSpacing)
+  const minPct = Number(minPricePercentage)
+  const maxPct = Number(maxPricePercentage)
+  if (!Number.isFinite(tick) || !Number.isInteger(tickSpacing) || tickSpacing <= 0 || !Number.isFinite(minPct) || !Number.isFinite(maxPct)) {
+    throw new Error('Invalid rebalance range parameters')
+  }
   const priceDiffPerTick = 0.01 * tickSpacing
   const current = Math.floor(tick / tickSpacing) * tickSpacing
-  const tickLower = current - ceilTickSpaces(minPricePercentage, priceDiffPerTick) * tickSpacing
-  const tickUpper = current + tickSpacing + ceilTickSpaces(maxPricePercentage, priceDiffPerTick) * tickSpacing
+  const tickLower = current - ceilTickSpaces(minPct, priceDiffPerTick) * tickSpacing
+  const tickUpper = current + tickSpacing + ceilTickSpaces(maxPct, priceDiffPerTick) * tickSpacing
 
   const usableMin = Math.ceil(MIN_TICK / tickSpacing) * tickSpacing
   const usableMax = Math.floor(MAX_TICK / tickSpacing) * tickSpacing
-  if (tickLower < usableMin || tickUpper > usableMax) {
+  if (!(tickLower >= usableMin && tickUpper <= usableMax && tickLower < tickUpper)) {
     throw new Error('Cannot build the requested NFT target range inside the pool tick bounds')
   }
   return { tickLower, tickUpper, current }
@@ -547,12 +571,15 @@ function cloneSettings(settings) {
 
 // The position's automation settings. Like the quote API, they only exist while the Sickle has approved an
 // automation strategy (any: older strategy versions are still approved on some Sickles); otherwise the defaults apply.
-async function readNftSettings(ctx) {
-  const { nftSettingsRegistry } = ctx.chain
-  if (!nftSettingsRegistry) return DEFAULT_NFT_SETTINGS
+export async function readNftSettings(ctx) {
   const sickle = await holder(ctx)
   const approved = await ctx.client.readContract({ address: sickle, abi: SICKLE_APPROVED_ABI, functionName: 'approved' })
   if (approved === zeroAddress) return DEFAULT_NFT_SETTINGS
+
+  const { nftSettingsRegistry } = ctx.chain
+  if (!nftSettingsRegistry) {
+    throw new Error(`Cannot preserve active automation settings on chain ${ctx.chainId}: nftSettingsRegistry is not configured`)
+  }
 
   return ctx.client.readContract({
     address: nftSettingsRegistry,
@@ -617,7 +644,7 @@ function zapInParams(ctx, zap, tokenId, tickLower, tickUpper) {
 // price, and size the add's minimums. The quote API gets this from vfat's own router (/v4/zap-in), which we
 // can't use, so the ratio is solved here (pool-liquidity-math: univ3UnitAmountsRatio / splitAmountByRatio) and the
 // swap is re-sized from the aggregator's real rate. The minimums follow RouterZapInRouteFinalizer.
-async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, addSlippagePct, swapInputScaleBps) {
+export async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, addSlippagePct, swapInputScaleBps, baseSwapAmount) {
   const sender = await holder(ctx)
   const sa = getSqrtRatioAtTick(tickLower)
   const sb = getSqrtRatioAtTick(tickUpper)
@@ -628,10 +655,10 @@ async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, 
   const rn = (sc - sa) * sc * sb
   const rd = (sb - sc) * Q192
   let sellIndex, sizeFor
-  if (state.tick < tickLower) {
+  if (sc <= sa) {
     sellIndex = 1
     sizeFor = () => a1
-  } else if (state.tick >= tickUpper) {
+  } else if (sc >= sb) {
     sellIndex = 0
     sizeFor = () => a0
   } else if (a1 * rd > rn * a0) {
@@ -649,7 +676,7 @@ async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, 
   // The pool price as the swap rate to start from.
   const rate = sellIndex === 0 ? [sc * sc, Q192] : [Q192, sc * sc]
 
-  const inRange = state.tick >= tickLower && state.tick < tickUpper
+  const inRange = sc > sa && sc < sb
   let amount = inRange ? sizeFor(...rate) : available
   if (amount > available) amount = available
 
@@ -657,26 +684,38 @@ async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, 
   const total = a0 * sc * sc / Q192 + a1
   const valueOf = x => sellIndex === 0 ? x * sc * sc / Q192 : x
   const isTiny = x => x <= 0n || (other > 0n && valueOf(x) * 10000n < total * MIN_ZAP_SWAP_SHARE_BP)
-  const quote = amountIn => quoteSwap({ chainId: ctx.chainId, tokenIn, tokenOut, amountIn, sender, slippageBps })
+  const quoteFn = ctx.quoteSwap || quoteSwap
+  const quote = amountIn => quoteFn({ chainId: ctx.chainId, tokenIn, tokenOut, amountIn, sender, slippageBps })
 
   const routes = []
-  if (!isTiny(amount)) {
+  if (swapInputScaleBps !== undefined && baseSwapAmount !== undefined) {
+    const scaled = baseSwapAmount * BigInt(swapInputScaleBps) / 10000n
+    if (scaled > 0n) routes.push(await quote(scaled))
+  } else if (!isTiny(amount)) {
     // Selling into the position's own pool moves the price the add is made at; thin pools need a smaller swap.
-    let route = inRange ? await quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amount, quote }) : null
-    if (!route) {
+    const impacted = inRange ? await quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amount, quote, isTiny }) : null
+    let route = impacted ? impacted.route : null
+    if (!impacted) {
       for (let i = 0; i < MAX_ZAP_QUOTES; i++) {
         route = await quote(amount)
         if (amount === available) break
         let next = sizeFor(route.amountOut, route.amountIn)
         if (next > available) next = available
+        if (next <= 0n || isTiny(next)) {
+          route = null
+          break
+        }
         const diff = next > amount ? next - amount : amount - next
         if (diff * 10000n <= amount * ZAP_SWAP_TOLERANCE_BP) break
         amount = next
       }
     }
     // A retry sells a smaller share of the planned amount, as planWithdraw does.
-    if (swapInputScaleBps !== undefined) route = await quote(route.amountIn * BigInt(swapInputScaleBps) / 10000n)
-    routes.push(route)
+    if (route && swapInputScaleBps !== undefined) {
+      const scaled = route.amountIn * BigInt(swapInputScaleBps) / 10000n
+      route = scaled > 0n ? await quote(scaled) : null
+    }
+    if (route) routes.push(route)
   }
 
   // The inventory each leg is minted from: what is kept, plus the swap's guaranteed minimum output.
@@ -687,7 +726,7 @@ async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, 
   }
   if (basis[0] <= 0n && basis[1] <= 0n) throw new Error('Nothing to add to the position after swapping')
   if ((basis[0] <= 0n) !== (basis[1] <= 0n)) {
-    const wanted = state.tick < tickLower ? 0 : state.tick >= tickUpper ? 1 : undefined
+    const wanted = sc <= sa ? 0 : sc >= sb ? 1 : undefined
     if (wanted === undefined || basis[wanted] <= 0n) throw new Error('The swap would leave one token that the target range cannot take')
   }
   return { routes, minAmounts: minAddAmounts(basis, sc, slippageBps, addSlippagePct) }
@@ -695,9 +734,9 @@ async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippageBps, 
 
 // Size and quote a zap-in swap whose own price impact on the position's pool matters: the ratio the range needs
 // is taken at the price after the swap, which the aggregator's route moves through the volume it sends to this
-// pool (QuoterV2 prices that). Returns the quoted route, or null when the swap barely moves the pool (or it
-// can't be priced), so the plain rate-based sizing applies.
-async function quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amount, quote }) {
+// pool (QuoterV2 prices that). Returns `{ route }` (or `{ route: null }` when impact shrinks the swap to zero),
+// or null when the swap barely moves the pool (or it can't be priced), so the plain rate-based sizing applies.
+async function quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amount, quote, isTiny }) {
   const quoter = UNIV3_QUOTERS[ctx.chainId]
   if (!quoter) return null
   const sc = state.sqrtPriceX96
@@ -752,6 +791,7 @@ async function quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amou
     }
 
     let size = await balanced()
+    if (size <= 0n || isTiny(size)) return { route: null }
     let route
     for (let i = 0; i < MAX_IMPACT_QUOTES; i++) {
       route = await quote(size)
@@ -761,11 +801,12 @@ async function quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amou
       rate = [route.amountOut, route.amountIn]
       if (i === MAX_IMPACT_QUOTES - 1) break
       const next = await balanced()
+      if (next <= 0n || isTiny(next)) return { route: null }
       const diff = next > size ? next - size : size - next
       if (diff * 1000n <= size * ZAP_IMPACT_TOLERANCE_PER_MILLE) break
       size = next
     }
-    return route
+    return { route }
   } catch (e) {
     if (!e.pricingFailed) throw e
     console.warn('Could not model the swap price impact, sizing at the pool price:', e.shortMessage || e.message)
@@ -777,7 +818,8 @@ async function quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amou
 // two tokens by value (RouterZapInRouteFinalizer.addWithFinalMinAmounts / minAddAmountsByTotalDust). Values use
 // the pool price, which only matters relative to each other.
 function minAddAmounts(basis, sqrtPriceX96, slippageBps, addSlippagePct) {
-  const afterSlippage = basis.map(b => b * BigInt(10000 - slippageBps) / 10000n)
+  const clampedBps = Math.max(0, Math.min(10000, Number.isFinite(Number(slippageBps)) ? Math.round(Number(slippageBps)) : 0))
+  const afterSlippage = basis.map(b => b * BigInt(10000 - clampedBps) / 10000n)
   const price = (Number(sqrtPriceX96) / 2 ** 96) ** 2
   const value0 = Number(afterSlippage[0]) * price
   const value1 = Number(afterSlippage[1])
@@ -789,7 +831,8 @@ function minAddAmounts(basis, sqrtPriceX96, slippageBps, addSlippagePct) {
 }
 
 function applySlippagePct(amount, pct) {
-  return amount * BigInt(Math.floor(10000 - pct * 100)) / 10000n
+  const clamped = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0))
+  return amount * BigInt(Math.floor(10000 - clamped * 100)) / 10000n
 }
 
 async function succeeds(ctx, account, data) {
@@ -886,28 +929,6 @@ function positionAmounts(sqrtPriceX96, tickLower, tickUpper, liquidity) {
     (scaledLiquidity * (maxSqrtPrice - price)) / (maxSqrtPrice * price),
     (scaledLiquidity * (price - minSqrtPrice)) >> 192n,
   ]
-}
-
-// Uniswap V3 TickMath.getSqrtRatioAtTick, exact (src/js/uniswap's version is a float approximation).
-const TICK_RATIOS = [
-  0xfff97272373d413259a46990580e213an, 0xfff2e50f5f656932ef12357cf3c7fdccn, 0xffe5caca7e10e4e61c3624eaa0941cd0n,
-  0xffcb9843d60f6159c9db58835c926644n, 0xff973b41fa98c081472e6896dfb254c0n, 0xff2ea16466c96a3843ec78b326b52861n,
-  0xfe5dee046a99a2a811c461f1969c3053n, 0xfcbe86c7900a88aedcffc83b479aa3a4n, 0xf987a7253ac413176f2b074cf7815e54n,
-  0xf3392b0822b70005940c7a398e4b70f3n, 0xe7159475a2c29b7443b29c7fa6e889d9n, 0xd097f3bdfd2022b8845ad8f792aa5825n,
-  0xa9f746462d870fdf8a65dc1f90e061e5n, 0x70d869a156d2a1b890bb3df62baf32f7n, 0x31be135f97d08fd981231505542fcfa6n,
-  0x9aa508b5b7a84e1c677de54f3e99bc9n, 0x5d6af8dedb81196699c329225ee604n, 0x2216e584f5fa1ea926041bedfe98n,
-  0x48a170391f7dc42444e8fa2n,
-]
-const MAX_UINT256 = (1n << 256n) - 1n
-
-function getSqrtRatioAtTick(tick) {
-  const absTick = Math.abs(tick)
-  let ratio = absTick & 1 ? 0xfffcb933bd6fad37aa2d162d1a594001n : 1n << 128n
-  TICK_RATIOS.forEach((r, i) => {
-    if (absTick & (2 << i)) ratio = (ratio * r) >> 128n
-  })
-  if (tick > 0) ratio = MAX_UINT256 / ratio
-  return (ratio >> 32n) + (ratio % (1n << 32n) > 0n ? 1n : 0n)
 }
 
 function callData(ctx, functionName, args) {
