@@ -115,6 +115,22 @@ function isTimeoutOrAbortError(err) {
   return err?.name === 'TimeoutError' || err?.name === 'AbortError'
 }
 
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) {
+    return Promise.reject(signal.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+  }
+  let onAbort
+  const abortPromise = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason || Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  promise.catch(() => {})
+  return Promise.race([promise, abortPromise]).finally(() => {
+    signal.removeEventListener('abort', onAbort)
+  })
+}
+
 export function createProxyHandler(options = {}) {
   const env = options.env || process.env
   const fetchImpl = options.fetch || fetch
@@ -128,24 +144,57 @@ export function createProxyHandler(options = {}) {
   const alchemyApiKey = env.ALCHEMY_API_KEY || ''
   const kyberClientId = env.KYBER_CLIENT_ID || 'vfat-tools'
 
-  async function fetchUpstream(res, targetUrl, init = {}) {
-    const clientAbort = new AbortController()
-    const onClose = () => {
-      if (!res.writableEnded) clientAbort.abort(new Error('Client disconnected'))
+  async function fetchUpstream(clientAbort, targetUrl, init = {}, readMode = 'json') {
+    if (clientAbort.signal.aborted) {
+      throw clientAbort.signal.reason || Object.assign(new Error('Client disconnected'), { name: 'AbortError' })
     }
-    res.once('close', onClose)
-    const timeoutSignal = AbortSignal.timeout(upstreamTimeoutMs)
+    const timeoutController = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      const err = new Error('Upstream request timed out')
+      err.name = 'TimeoutError'
+      timeoutController.abort(err)
+    }, upstreamTimeoutMs)
     const signal = typeof AbortSignal.any === 'function'
-      ? AbortSignal.any([clientAbort.signal, timeoutSignal])
-      : timeoutSignal
+      ? AbortSignal.any([clientAbort.signal, timeoutController.signal])
+      : timeoutController.signal
     try {
-      return await fetchImpl(targetUrl, { ...init, signal })
+      const resp = await raceWithSignal(fetchImpl(targetUrl, { ...init, signal }), signal)
+      if (readMode === 'text') {
+        const text = await raceWithSignal(resp.text(), signal)
+        return { resp, text }
+      }
+      if (typeof resp.text === 'function') {
+        const text = await raceWithSignal(resp.text(), signal)
+        let json = null
+        try {
+          json = JSON.parse(text)
+        } catch {}
+        return { resp, text, json }
+      }
+      const json = await raceWithSignal(resp.json(), signal).catch(() => null)
+      return { resp, json }
+    } catch (e) {
+      if (timedOut) {
+        const err = new Error('Upstream request timed out')
+        err.name = 'TimeoutError'
+        throw err
+      }
+      throw e
     } finally {
-      res.removeListener('close', onClose)
+      clearTimeout(timer)
     }
   }
 
   return async function handleRequest(req, res) {
+    const clientAbort = new AbortController()
+    const onClose = () => {
+      if (!res.writableEnded) {
+        clientAbort.abort(Object.assign(new Error('Client disconnected'), { name: 'AbortError' }))
+      }
+    }
+    res.once('close', onClose)
     try {
       // Basic CORS for same-origin setups; adjust if you need cross-origin.
       res.setHeader('access-control-allow-origin', '*')
@@ -201,8 +250,12 @@ export function createProxyHandler(options = {}) {
         const headers = { accept: 'application/json' }
         if (positionsApiKey) headers.authorization = `Bearer ${positionsApiKey}`
 
-        const upstreamResp = await fetchUpstream(res, upstream.toString(), { method: 'GET', headers })
-        const text = await upstreamResp.text()
+        const { resp: upstreamResp, text } = await fetchUpstream(
+          clientAbort,
+          upstream.toString(),
+          { method: 'GET', headers },
+          'text'
+        )
         try {
           JSON.parse(text)
         } catch {
@@ -249,14 +302,19 @@ export function createProxyHandler(options = {}) {
           upstream.searchParams.set('pageSize', '100')
           if (pageKey) upstream.searchParams.set('pageKey', pageKey)
 
-          const upstreamResp = await fetchUpstream(res, upstream.toString(), { headers: { accept: 'application/json' } })
+          if (clientAbort.signal.aborted || res.destroyed) return
+          const { resp: upstreamResp, json: data } = await fetchUpstream(
+            clientAbort,
+            upstream.toString(),
+            { headers: { accept: 'application/json' } },
+            'json'
+          )
           if (!upstreamResp.ok) {
             // Never echo the upstream URL: it carries the key.
             sendJson(res, 502, { error: `NFT upstream failed (${upstreamResp.status})` })
             return
           }
 
-          const data = await upstreamResp.json().catch(() => null)
           if (!data || typeof data !== 'object') {
             sendJson(res, 502, { error: 'NFT upstream returned invalid JSON' })
             return
@@ -318,20 +376,30 @@ export function createProxyHandler(options = {}) {
         let routeSummary
         let built
         for (let attempt = 0; attempt < 3; attempt++) {
-          const routesResp = await fetchUpstream(res, routes.toString(), { headers })
-          const routesJson = await routesResp.json().catch(() => null)
+          if (clientAbort.signal.aborted || res.destroyed) return
+          const { resp: routesResp, json: routesJson } = await fetchUpstream(
+            clientAbort,
+            routes.toString(),
+            { headers },
+            'json'
+          )
           routeSummary = routesJson?.data?.routeSummary
           if (!routesResp.ok || !routeSummary) {
             sendJson(res, 502, { error: `No swap route (${routesJson?.message || routesResp.status})` })
             return
           }
 
-          const buildResp = await fetchUpstream(res, `${KYBER_API_URL}/${slug}/api/v1/route/build`, {
-            method: 'POST',
-            headers: { ...headers, 'content-type': 'application/json' },
-            body: JSON.stringify({ routeSummary, sender, recipient: sender, slippageTolerance: slippageBps }),
-          })
-          const buildJson = await buildResp.json().catch(() => null)
+          if (clientAbort.signal.aborted || res.destroyed) return
+          const { resp: buildResp, json: buildJson } = await fetchUpstream(
+            clientAbort,
+            `${KYBER_API_URL}/${slug}/api/v1/route/build`,
+            {
+              method: 'POST',
+              headers: { ...headers, 'content-type': 'application/json' },
+              body: JSON.stringify({ routeSummary, sender, recipient: sender, slippageTolerance: slippageBps }),
+            },
+            'json'
+          )
           built = buildJson?.data
           if (buildResp.ok && built?.data && built?.routerAddress) break
           if (attempt === 2) {
@@ -453,8 +521,12 @@ export function createProxyHandler(options = {}) {
       }
       upstream.searchParams.set('apikey', apiKey)
 
-      const upstreamResp = await fetchUpstream(res, upstream.toString(), { method: 'GET', headers: { accept: 'application/json' } })
-      const text = await upstreamResp.text()
+      const { resp: upstreamResp, text } = await fetchUpstream(
+        clientAbort,
+        upstream.toString(),
+        { method: 'GET', headers: { accept: 'application/json' } },
+        'text'
+      )
       try {
         JSON.parse(text)
       } catch {
@@ -464,7 +536,7 @@ export function createProxyHandler(options = {}) {
 
       sendJsonText(res, upstreamResp.status, text)
     } catch (e) {
-      if (res.writableEnded || res.destroyed) return
+      if (clientAbort.signal.aborted || res.writableEnded || res.destroyed) return
       if (isTimeoutOrAbortError(e)) {
         if (!res.headersSent) sendJson(res, 504, { error: 'Upstream request timed out' })
         else res.destroy()
@@ -473,6 +545,8 @@ export function createProxyHandler(options = {}) {
       console.error('[proxy] request failed:', e?.message || e)
       if (!res.headersSent) sendJson(res, 500, { error: 'Internal proxy error' })
       else res.destroy()
+    } finally {
+      res.removeListener('close', onClose)
     }
   }
 }

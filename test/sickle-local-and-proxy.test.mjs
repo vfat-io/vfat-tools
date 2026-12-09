@@ -19,9 +19,12 @@ import {
   parseTokenIdFromNftTxRow,
   getOwnedErc721TokenIdsViaProxy,
   getOwnedErc721TokenIdsViaAlchemy,
+  fetchPositionsViaProxy,
+  resolveOwnedErc721TokenIds,
   getErc20MetaCached,
   getTokenUsdPrices,
 } from '../src/js/sickle/protocols/uniswap_v4.js'
+import { ethers } from 'ethers'
 import {
   OperationType,
   parseChainId,
@@ -44,6 +47,7 @@ async function withServer(handler, fn) {
   try {
     return await fn(`http://127.0.0.1:${port}`)
   } finally {
+    server.closeAllConnections?.()
     await new Promise(resolve => server.close(resolve))
   }
 }
@@ -487,4 +491,190 @@ test('sickle utils parseChainId, formatHexQuantity, initializeWalletProvider, an
     globalThis.alert = prevAlert
     globalThis.setTimeout = prevSetTimeout
   }
+})
+
+test('uniswap_v4 timeouts stay active while streaming response bodies', async () => {
+  const timers = []
+  const slowBodyHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.flushHeaders()
+    const t = setTimeout(() => {
+      if (!res.destroyed) res.end(JSON.stringify({ ids: ['1'], positions: [] }))
+    }, 300)
+    timers.push(t)
+    res.on('close', () => clearTimeout(t))
+  }
+
+  try {
+    await withServer(slowBodyHandler, async (base) => {
+      const started = Date.now()
+      await assert.rejects(
+        getOwnedErc721TokenIdsViaAlchemy({
+          chainId: 8453,
+          contractAddress: ADDR_B,
+          ownerAddress: ADDR_A,
+          bases: [base],
+          timeoutMs: 40,
+        }),
+        /timed out/i
+      )
+      assert(Date.now() - started < 220, 'timeout must abort stalled body before delayed response completes')
+
+      await assert.rejects(
+        fetchPositionsViaProxy({ address: ADDR_A }, { bases: [base], timeoutMs: 40 }),
+        /timed out/i
+      )
+    })
+  } finally {
+    for (const t of timers) clearTimeout(t)
+  }
+})
+
+test('uniswap_v4 rejects truncated Etherscan history at the page cap so resolveOwnedErc721TokenIds falls back onchain', async () => {
+  const prevFetch = globalThis.fetch
+  const prevWindow = globalThis.window
+  const transferTopic = ethers.utils.id('Transfer(address,address,uint256)')
+  const ownerTopic = ethers.utils.hexZeroPad(ethers.utils.getAddress(ADDR_A), 32)
+  const zeroTopic = ethers.utils.hexZeroPad(ethers.constants.AddressZero, 32)
+  const fullPage = Array.from({ length: 10000 }, () => ({ from: ADDR_C, to: ADDR_A, tokenID: '1' }))
+  let proxyPagesFetched = 0
+
+  try {
+    globalThis.window = { customNetworks: [] }
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/api/nfts')) {
+        return new Response(JSON.stringify({ ids: [] }), { status: 200 })
+      }
+      proxyPagesFetched++
+      const page = Number(new URL(url).searchParams.get('page'))
+      if (page <= 20) {
+        return new Response(JSON.stringify({ status: '1', result: fullPage }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        status: '1',
+        result: [
+          { from: ADDR_A, to: ADDR_C, tokenID: '1' },
+          { from: ADDR_C, to: ADDR_A, tokenID: '2' },
+        ],
+      }), { status: 200 })
+    }
+
+    await assert.rejects(
+      getOwnedErc721TokenIdsViaProxy({
+        chainId: 1,
+        contractAddress: ADDR_B,
+        ownerAddress: ADDR_A,
+        bases: ['https://example.test/api/etherscan-v2'],
+      }),
+      /exceeded 20-page limit/i
+    )
+    assert.equal(proxyPagesFetched, 20)
+
+    const fallbackIds = await resolveOwnedErc721TokenIds({
+      App: {
+        provider: {
+          getLogs: async ({ topics }) => {
+            if (topics[2] === ownerTopic) {
+              return [{
+                blockNumber: 10,
+                logIndex: 0,
+                topics: [transferTopic, zeroTopic, ownerTopic, ethers.utils.hexZeroPad('0x02', 32)],
+              }]
+            }
+            return []
+          },
+        },
+      },
+      chainId: 1,
+      contractAddress: ADDR_B,
+      ownerAddress: ADDR_A,
+      bases: ['https://example.test/api/etherscan-v2'],
+    })
+    assert.deepEqual(fallbackIds, [2n])
+  } finally {
+    globalThis.fetch = prevFetch
+    globalThis.window = prevWindow
+  }
+})
+
+test('proxy retains client-disconnect cancellation through body streaming and cancels multi-step followups', async () => {
+  let capturedSignal = null
+  let resolveBodyWait = null
+  let bodyStarted = null
+  const bodyStartedPromise = new Promise(resolve => { bodyStarted = resolve })
+
+  const positionsFetch = async (_url, { signal }) => {
+    capturedSignal = signal
+    return {
+      status: 200,
+      ok: true,
+      text: () => new Promise((resolve) => {
+        resolveBodyWait = resolve
+        bodyStarted()
+      }),
+    }
+  }
+
+  await withServer(
+    createProxyHandler({
+      env: { POSITIONS_API_URL: 'https://positions.example/v1' },
+      fetch: positionsFetch,
+      upstreamTimeoutMs: 5000,
+    }),
+    async (base) => {
+      const req = http.request(`${base}/api/positions?address=${ADDR_A}`)
+      req.on('error', () => {})
+      req.end()
+      await bodyStartedPromise
+      assert.equal(capturedSignal.aborted, false)
+      req.destroy()
+      await new Promise(resolve => setTimeout(resolve, 40))
+      assert.equal(capturedSignal.aborted, true, 'upstream signal must abort when downstream disconnects during body read')
+      resolveBodyWait('{}')
+    }
+  )
+
+  // Multi-step swap-quote must not start route/build if client disconnected during routes read.
+  const swapUrls = []
+  let releaseRoutesBody
+  let routesStarted
+  const routesStartedPromise = new Promise(resolve => { routesStarted = resolve })
+  const swapFetch = async (url, { signal }) => {
+    swapUrls.push(String(url))
+    return {
+      status: 200,
+      ok: true,
+      text: () => new Promise((resolve) => {
+        releaseRoutesBody = () => resolve(JSON.stringify({
+          data: {
+            routeSummary: {
+              tokenIn: ADDR_A,
+              tokenOut: ADDR_B,
+              amountIn: '1000',
+              amountOut: '1000',
+              route: [],
+            },
+          },
+        }))
+        routesStarted()
+        signal.addEventListener('abort', () => {}, { once: true })
+      }),
+    }
+  }
+
+  await withServer(
+    createProxyHandler({ env: {}, fetch: swapFetch, upstreamTimeoutMs: 5000 }),
+    async (base) => {
+      const q = `chainid=42161&tokenIn=${ADDR_A}&tokenOut=${ADDR_B}&amountIn=1000&sender=${ADDR_C}&slippageBps=50`
+      const req = http.request(`${base}/api/swap-quote?${q}`)
+      req.on('error', () => {})
+      req.end()
+      await routesStartedPromise
+      req.destroy()
+      await new Promise(resolve => setTimeout(resolve, 40))
+      releaseRoutesBody()
+      await new Promise(resolve => setTimeout(resolve, 40))
+      assert.equal(swapUrls.length, 1, 'must not issue route/build after client disconnect')
+    }
+  )
 })

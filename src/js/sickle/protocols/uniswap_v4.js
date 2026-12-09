@@ -32,13 +32,30 @@ const DEFAULT_PRICE_TIMEOUT_MS = 5000
 const MAX_ETHERSCAN_PAGES = 20
 const MASK256 = (1n << 256n) - 1n
 
-async function fetchWithTimeout(url, init = {}, timeoutMs = DEFAULT_PROXY_TIMEOUT_MS) {
+async function fetchJsonWithTimeout(url, init = {}, timeoutMs = DEFAULT_PROXY_TIMEOUT_MS, errorLabel = 'Request') {
   const controller = typeof AbortController === 'function' ? new AbortController() : null
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
+  let timer = null
+  let timedOut = false
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      if (controller) controller.abort()
+      reject(new Error(`Request timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+  })
+  const work = (async () => {
+    const resp = await fetch(url, controller ? { ...init, signal: controller.signal } : init)
+    if (!resp.ok) {
+      try { await resp.body?.cancel?.() } catch {}
+      throw new Error(`${errorLabel} (${resp.status})`)
+    }
+    return await resp.json()
+  })()
+  work.catch(() => {})
   try {
-    return await fetch(url, controller ? { ...init, signal: controller.signal } : init)
+    return await Promise.race([work, timeoutPromise])
   } catch (e) {
-    if (e?.name === 'AbortError') throw new Error(`Request timed out after ${timeoutMs}ms`)
+    if (timedOut || e?.name === 'AbortError') throw new Error(`Request timed out after ${timeoutMs}ms`)
     throw e
   } finally {
     if (timer) clearTimeout(timer)
@@ -59,9 +76,7 @@ export async function fetchEtherscanV2ViaProxy(params, opts = {}, retry = 0) {
   for (const base of bases) {
     const url = `${String(base).replace(/\?$/u, '')}?${search.toString()}`
     try {
-      const resp = await fetchWithTimeout(url, { method: 'GET' }, timeoutMs)
-      if (!resp.ok) throw new Error(`Proxy request failed (${resp.status})`)
-      const res = await resp.json()
+      const res = await fetchJsonWithTimeout(url, { method: 'GET' }, timeoutMs, 'Proxy request failed')
       console.log('fetchProxy result', res)
       if (String(res?.status) === '0' && !Array.isArray(res?.result)) {
         const detail = String(res?.result || res?.message || '')
@@ -104,6 +119,7 @@ export async function getOwnedErc721TokenIdsViaProxy({ chainId, contractAddress,
 
   const offset = 10000
   let page = 1
+  let completed = false
 
   while (page <= MAX_ETHERSCAN_PAGES) {
     const data = await fetchEtherscanV2ViaProxy(
@@ -122,12 +138,18 @@ export async function getOwnedErc721TokenIdsViaProxy({ chainId, contractAddress,
 
     if (!Array.isArray(data?.result)) {
       const msg = `${data?.message || ''} ${data?.result || ''}`
-      if (/no (?:transactions|records) found/i.test(msg)) break
+      if (/no (?:transactions|records) found/i.test(msg)) {
+        completed = true
+        break
+      }
       throw new Error(`Indexer error: ${String(data?.result || data?.message || 'Unexpected response')}`)
     }
 
     const rows = data.result
-    if (rows.length === 0) break
+    if (rows.length === 0) {
+      completed = true
+      break
+    }
 
     for (const row of rows) {
       const from = normalizeAddress(row?.from)
@@ -139,8 +161,15 @@ export async function getOwnedErc721TokenIdsViaProxy({ chainId, contractAddress,
       else if (from === owner) owned.delete(tokenId.toString())
     }
 
-    if (rows.length < offset) break
+    if (rows.length < offset) {
+      completed = true
+      break
+    }
     page++
+  }
+
+  if (!completed) {
+    throw new Error(`Indexer transfer history exceeded ${MAX_ETHERSCAN_PAGES}-page limit`)
   }
 
   return Array.from(owned)
@@ -223,9 +252,12 @@ export async function getOwnedErc721TokenIdsViaAlchemy({ chainId, contractAddres
   let lastErr = null
   for (const base of list) {
     try {
-      const resp = await fetchWithTimeout(`${String(base).replace(/\?$/u, '')}?${search.toString()}`, {}, Number(timeoutMs || DEFAULT_PROXY_TIMEOUT_MS))
-      if (!resp.ok) throw new Error(`NFT request failed (${resp.status})`)
-      const data = await resp.json()
+      const data = await fetchJsonWithTimeout(
+        `${String(base).replace(/\?$/u, '')}?${search.toString()}`,
+        {},
+        Number(timeoutMs || DEFAULT_PROXY_TIMEOUT_MS),
+        'NFT request failed'
+      )
       return (Array.isArray(data?.ids) ? data.ids : [])
         .map(x => BigInt(String(x)))
         .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
@@ -263,9 +295,12 @@ export async function fetchPositionsViaProxy({ address }, opts = {}) {
   let lastErr = null
   for (const base of bases) {
     try {
-      const resp = await fetchWithTimeout(`${String(base).replace(/\?$/u, '')}?${search.toString()}`, {}, Number(opts.timeoutMs || DEFAULT_PROXY_TIMEOUT_MS))
-      if (!resp.ok) throw new Error(`Positions request failed (${resp.status})`)
-      return await resp.json()
+      return await fetchJsonWithTimeout(
+        `${String(base).replace(/\?$/u, '')}?${search.toString()}`,
+        {},
+        Number(opts.timeoutMs || DEFAULT_PROXY_TIMEOUT_MS),
+        'Positions request failed'
+      )
     } catch (e) {
       lastErr = e
     }
@@ -282,11 +317,12 @@ export async function getOwnedErc721TokenIdsFromPositions({
   ownerAddress,
   walletAddress,
   bases,
+  timeoutMs,
 }) {
   const address = walletAddress || ownerAddress
   if (!address) throw new Error('Positions lookup needs an address')
 
-  const payload = await fetchPositionsViaProxy({ address }, { bases })
+  const payload = await fetchPositionsViaProxy({ address }, { bases, timeoutMs })
   const rows = Array.isArray(payload) ? payload : payload?.positions || payload?.balances || []
 
   const manager = normalizeAddress(contractAddress)
@@ -661,9 +697,7 @@ export async function getTokenUsdPrices(chainId, tokenAddresses, opts = {}) {
     }
     if (keyToAddr.size === 0) return out
     const url = `https://coins.llama.fi/prices/current/${[...keyToAddr.keys()].join(',')}`
-    const res = await fetchWithTimeout(url, {}, Number(opts.timeoutMs || DEFAULT_PRICE_TIMEOUT_MS))
-    if (!res.ok) throw new Error(`DefiLlama HTTP ${res.status}`)
-    const json = await res.json()
+    const json = await fetchJsonWithTimeout(url, {}, Number(opts.timeoutMs || DEFAULT_PRICE_TIMEOUT_MS), 'DefiLlama HTTP')
     for (const [key, addr] of keyToAddr) {
       const price = json?.coins?.[key]?.price
       if (typeof price === 'number' && Number.isFinite(price)) out.set(addr, price)
