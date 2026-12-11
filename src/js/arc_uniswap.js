@@ -1,5 +1,6 @@
 /* Uniswap v3 on Arc: listed pools, wallet and custom pools, fee logs, pool-graph prices, RPC, and EIP-1193. */
 const { ethers } = require('ethers')
+import { formatEstimatedAmount } from './estimated_amount.mjs'
 
 document.addEventListener('DOMContentLoaded', function () { UniswapPage.start().catch(UniswapPage.fatal) })
 
@@ -80,7 +81,7 @@ const UniswapPage = (function () {
   const state = {
     pools: [], poolMap: new Map(), tokens: new Map(), prices: new Map(), confidence: new Map(),
     head: null, feeFrom: null, feeSeconds: 3600, feesReady: false, showZero: false,
-    eip1193: null, account: null, walletChain: null, boundProvider: null, reownUnsubscribe: null,
+    eip1193: null, account: null, walletChain: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
     action: null, actionInfo: null, positions: [], sending: false, status: '', spinner: null, active: 0, waiting: [], generation: 0
   }
   const byId = id => document.getElementById(id)
@@ -97,7 +98,11 @@ const UniswapPage = (function () {
   const priceText = value => { if (!Number.isFinite(value) || value <= 0) return '—'; if (value >= 1e15) return '∞'; if (value >= 1e6) return compact(value); return String(Number(value.toPrecision(5))) }
   const amountNum = (value, decimals) => { try { const number = Number(ethers.utils.formatUnits(value, decimals)); return Number.isFinite(number) ? number : NaN } catch (_) { return NaN } }
   const formatAmount = (value, decimals) => { try { const parts = ethers.utils.formatUnits(value, decimals).split('.'); const tail = (parts[1] || '').slice(0, 5).replace(/0+$/, ''); return tail ? parts[0] + '.' + tail : parts[0] } catch (_) { return '—' } }
-  const floatAmount = (raw, decimals) => { if (!Number.isFinite(raw) || raw <= 0 || decimals === null) return ''; const value = raw / (10 ** decimals); if (!Number.isFinite(value) || value <= 0) return ''; if (value >= 1e21) return BigInt(Math.floor(value)).toString(); const fixed = value.toFixed(Math.min(decimals, 18)); const trimmed = fixed.indexOf('.') >= 0 ? fixed.replace(/\.?0+$/, '') : fixed; return trimmed === '0' ? '' : trimmed }
+  function floatAmount (raw, decimals) {
+    if (!Number.isFinite(raw) || raw <= 0 || decimals === null) return ''
+    const text = formatEstimatedAmount(raw / (10 ** decimals), Math.min(decimals, 18))
+    return text === '0' ? '' : text
+  }
   const bigFloor = value => { if (!Number.isFinite(value) || value <= 0) return ethers.constants.Zero; return ethers.BigNumber.from(BigInt(Math.floor(value)).toString()) }
   const e = (tag, options) => { const node = document.createElement(tag); const o = options || {}; if (o.text !== undefined) node.textContent = o.text; if (o.className) node.className = o.className; if (o.id) node.id = o.id; if (o.type) node.type = o.type; if (o.disabled) node.disabled = true; return node }
   const append = (parent, ...children) => { children.forEach(child => parent.appendChild(child)); return parent }
@@ -596,9 +601,16 @@ const UniswapPage = (function () {
   }
 
   function bindProvider (provider) {
-    if (!provider || state.boundProvider === provider || !provider.on) return; state.boundProvider = provider
-    provider.on('accountsChanged', function (accounts) { adopt(provider, accounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error')) })
-    provider.on('chainChanged', function (chainId) { adopt(provider, state.account ? [state.account] : [], chainId).catch(error => setStatus(errText(error), 'error')) })
+    if (!provider || typeof provider.on !== 'function' || state.boundProviders.has(provider)) return
+    state.boundProviders.add(provider)
+    provider.on('accountsChanged', function (accounts) {
+      if (provider !== state.eip1193) return
+      adopt(provider, accounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error'))
+    })
+    provider.on('chainChanged', function (chainId) {
+      if (provider !== state.eip1193) return
+      adopt(provider, state.account ? [state.account] : [], chainId).catch(error => setStatus(errText(error), 'error'))
+    })
   }
 
   async function adopt (provider, accounts, chainId) {

@@ -100,7 +100,7 @@ const ThreeJanePage = (function () {
   const jane = new ethers.utils.Interface(janeAbi)
 
   const state = {
-    rpc: null, eip1193: null, account: null, walletChain: null, bound: false, reownUnsubscribe: null,
+    rpc: null, eip1193: null, account: null, walletChain: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
     tokens: new Map(), core: [], farms: [], pendle: [], lcc: [], curve: null, helper: null, jane: null,
     rewardData: {}, wallet: { balances: new Map(), cooldown: null, lcc: new Map(), claimed: zero, merkleClaim: null },
     block: null, loadingText: '', spinner: null, status: '', showZero: false, action: null, sending: false
@@ -547,10 +547,16 @@ const ThreeJanePage = (function () {
     state.eip1193 = provider
     state.account = accounts && accounts[0] ? ethers.utils.getAddress(accounts[0]) : null
     state.walletChain = walletChain ? lower(walletChain) : state.walletChain
-    if (provider && state.boundProvider !== provider && provider.on) {
-      state.boundProvider = provider
-      provider.on('accountsChanged', function (nextAccounts) { adopt(provider, nextAccounts || [], state.walletChain, true).catch(error => setStatus(errText(error), 'error')) })
-      provider.on('chainChanged', function (nextChain) { adopt(provider, state.account ? [state.account] : [], nextChain, true).catch(error => setStatus(errText(error), 'error')) })
+    if (provider && typeof provider.on === 'function' && !state.boundProviders.has(provider)) {
+      state.boundProviders.add(provider)
+      provider.on('accountsChanged', function (nextAccounts) {
+        if (provider !== state.eip1193) return
+        adopt(provider, nextAccounts || [], state.walletChain, true).catch(error => setStatus(errText(error), 'error'))
+      })
+      provider.on('chainChanged', function (nextChain) {
+        if (provider !== state.eip1193) return
+        adopt(provider, state.account ? [state.account] : [], nextChain, true).catch(error => setStatus(errText(error), 'error'))
+      })
     }
     if (!state.account) { render(); return false }
     render()

@@ -78,7 +78,7 @@ const UniswapV4Page = (function () {
   const state = {
     pools: [], poolMap: new Map(), tokens: new Map(), prices: new Map(), confidence: new Map(),
     head: null, headTime: null, blockSeconds: 0.5, feeFrom: null, feeSeconds: 0, feesReady: false, feeFailures: 0, showZero: false, permit2: null,
-    eip1193: null, account: null, walletChain: null, boundProvider: null, reownUnsubscribe: null,
+    eip1193: null, account: null, walletChain: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
     positions: [], nftCount: null, nftScan: null, action: null, actionInfo: null, sending: false, status: '', spinner: null,
     active: 0, waiting: [], generation: 0, walletGeneration: 0
   }
@@ -879,9 +879,16 @@ const UniswapV4Page = (function () {
   }
 
   function bindProvider (provider) {
-    if (!provider || state.boundProvider === provider || !provider.on) return; state.boundProvider = provider
-    provider.on('accountsChanged', function (accounts) { adopt(provider, accounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error')) })
-    provider.on('chainChanged', function (chainId) { adopt(provider, state.account ? [state.account] : [], chainId).catch(error => setStatus(errText(error), 'error')) })
+    if (!provider || typeof provider.on !== 'function' || state.boundProviders.has(provider)) return
+    state.boundProviders.add(provider)
+    provider.on('accountsChanged', function (accounts) {
+      if (provider !== state.eip1193) return
+      adopt(provider, accounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error'))
+    })
+    provider.on('chainChanged', function (chainId) {
+      if (provider !== state.eip1193) return
+      adopt(provider, state.account ? [state.account] : [], chainId).catch(error => setStatus(errText(error), 'error'))
+    })
   }
 
   async function adopt (provider, accounts, chainId) {
