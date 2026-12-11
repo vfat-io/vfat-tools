@@ -72,27 +72,39 @@ async function tryAllChunked(ethcallProvider, calls, chunkSize = 200) {
 }
 
 async function loadCurrentClPools(App) {
+  const pools = [];
+  let incomplete = false;
   try {
     const factory = new ethcall.Contract(CURRENT_CL_FACTORY_ADDRESS, CL_FACTORY_ABI);
     const [length] = await App.ethcallProvider.tryAll([factory.allPoolsLength()]);
-    const total = length ? Number(length) : 0;
-    const pools = [];
+    const total = Number(length);
+    if (length == null || !Number.isSafeInteger(total) || total < 0) {
+      throw new Error('Could not read the current CL pool count.');
+    }
     for (let start = 0; start < total; start += 200) {
       const count = Math.min(200, total - start);
       const addresses = await App.ethcallProvider.tryAll(Array.from({ length: count }, (_, i) => factory.allPools(start + i)));
       const validAddresses = addresses.filter(Boolean);
+      if (validAddresses.length !== count) incomplete = true;
+      if (!validAddresses.length) continue;
       const gauges = await App.ethcallProvider.tryAll(validAddresses.map(address => new ethcall.Contract(address, CL_TOKEN_ABI).gauge()));
       validAddresses.forEach((lpToken, i) => {
-        if (gauges[i] && gauges[i] !== ethers.constants.AddressZero) {
+        if (!gauges[i]) {
+          incomplete = true;
+        } else if (gauges[i] !== ethers.constants.AddressZero) {
           pools.push({ lpToken, gauge: gauges[i], isCurrent: true });
         }
       });
     }
-    return pools;
   } catch (error) {
     console.warn('Failed to load current CL pools:', error);
-    return [];
+    _print(`Warning: Some staked NFTs may be missing because the current CL pool scan failed. ${escapeAeroHtml(error?.message ?? error)}`);
+    return pools;
   }
+  if (incomplete) {
+    _print('Warning: Some staked NFTs may be missing because some current CL pool or gauge reads failed.');
+  }
+  return pools;
 }
 
 async function main() {

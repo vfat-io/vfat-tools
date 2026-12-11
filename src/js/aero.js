@@ -1,6 +1,7 @@
 /* Aero pools across FactoryRegistry deployments: V2 and CL discovery, onchain prices, EIP-1193. */
 const { ethers } = require('ethers')
 import { resolveAeroRewardToken, clRewards, encodeClaimEmissions } from './aero_rewards.mjs'
+import { formatEstimatedAmount } from './estimated_amount.mjs'
 import { getSickleChain } from './sickle/chains.js'
 
 document.addEventListener('DOMContentLoaded', function () { AeroPage.start().catch(AeroPage.fatal) })
@@ -197,7 +198,7 @@ const AeroPage = (function () {
     pools: [], tokens: new Map(), prices: new Map(), confidence: new Map(), factories: [],
     head: null, headTime: null, feeFrom: null, feeSeconds: null, feesReady: false, feeFailed: false,
     showZero: false, ready: false, voter: null, receipt: null, rewardToken: null, nftNote: '',
-    eip1193: null, account: null, walletChain: null, boundProvider: null, reownUnsubscribe: null,
+    eip1193: null, account: null, walletChain: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
     action: null, actionInfo: null, positions: [], positionsLoading: false, positionsFailed: false,
     sending: false, status: '', spinner: null
   }
@@ -905,7 +906,9 @@ const AeroPage = (function () {
   function requireWallet () { if (!state.account || !state.eip1193) throw new Error('Connect wallet.'); if (!correctChain()) throw new Error('Switch to ' + chain.name + '.') }
   function deadline () { return Math.floor(Date.now() / 1000) + 1200 }
   function parseAmount (value, info, label, allowZero) { if (!info || info.decimals == null) throw new Error(label + ' metadata unavailable.'); const text = String(value || '').trim() || (allowZero ? '0' : ''); try { const amount = ethers.utils.parseUnits(text, info.decimals); if (amount.lt(0) || (!allowZero && amount.isZero())) throw new Error(); return amount } catch (_) { throw new Error('Enter ' + label + '.') } }
-  function trimDecimal (value, decimals) { if (!Number.isFinite(value) || value <= 0) return ''; return value.toFixed(Math.min(decimals, 8)).replace(/\.?0+$/, '') }
+  function trimDecimal (value, decimals) {
+    return value > 0 ? formatEstimatedAmount(value, Math.min(decimals, 8)) : ''
+  }
   function slippageBps (action) { const value = Number(action.slippage); if (!Number.isFinite(value) || value < 0 || value > 50) throw new Error('Enter slippage between 0 and 50.'); return Math.round(value * 100) }
   function applySlippage (amount, bps) { return amount.mul(10000 - bps).div(10000) }
   function dialogField (host, label, key, value, onInput) { const row = e('div', { className: 'aero-input' }); const input = e('input'); input.type = 'text'; input.inputMode = 'decimal'; input.autocomplete = 'off'; input.value = value || ''; input.dataset.key = key; input.addEventListener('input', function () { if (!state.action) return; state.action[key] = input.value; if (onInput) onInput(input.value); refreshApprovals() }); append(row, e('label', { text: label }), input); host.appendChild(row); return input }
@@ -1347,10 +1350,16 @@ const AeroPage = (function () {
   async function refreshAfterAction () { await hydratePools(); compute(); if (state.account && correctChain()) await loadPositions(); render() }
 
   function bindProvider (provider) {
-    if (!provider || state.boundProvider === provider || !provider.on) return
-    state.boundProvider = provider
-    provider.on('accountsChanged', function (accounts) { adopt(provider, accounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error')) })
-    provider.on('chainChanged', function (chainId) { adopt(provider, state.account ? [state.account] : [], chainId).catch(error => setStatus(errText(error), 'error')) })
+    if (!provider || typeof provider.on !== 'function' || state.boundProviders.has(provider)) return
+    state.boundProviders.add(provider)
+    provider.on('accountsChanged', function (accounts) {
+      if (provider !== state.eip1193) return
+      adopt(provider, accounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error'))
+    })
+    provider.on('chainChanged', function (chainId) {
+      if (provider !== state.eip1193) return
+      adopt(provider, state.account ? [state.account] : [], chainId).catch(error => setStatus(errText(error), 'error'))
+    })
   }
   async function adopt (provider, accounts, chainId) {
     state.eip1193 = provider

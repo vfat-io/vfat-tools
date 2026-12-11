@@ -1,12 +1,16 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import { ethers } from 'ethers'
+import { formatEstimatedAmount } from '../src/js/estimated_amount.mjs'
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const require = createRequire(import.meta.url)
 
 function loadScriptInVm (relPath, sandboxExtras = {}) {
   const source = fs.readFileSync(path.join(rootDir, relPath), 'utf8')
@@ -118,6 +122,7 @@ test('base_aerodrome_new chunks multicalls, escapes HTML, and preflights stake/w
 
   const ctx = loadScriptInVm('src/static/js/base_aerodrome_new.js', {
     $: () => {},
+    console: { ...console, warn: () => {} },
     ethers: fakeEthers,
     ethcall: {
       Contract: function (addr) {
@@ -147,11 +152,35 @@ test('base_aerodrome_new chunks multicalls, escapes HTML, and preflights stake/w
   assert.equal(chunked.length, 450)
   assert.equal(chunked[449], 898)
 
-  // loadCurrentClPools returns [] on RPC failure instead of throwing
+  // The scan surfaces RPC errors safely and continues with any known pools.
   const emptyPools = await ctx.loadCurrentClPools({
-    ethcallProvider: { tryAll: async () => { throw new Error('rpc down') } }
+    ethcallProvider: { tryAll: async () => { throw new Error('<img onerror=1>') } }
   })
   assert.deepEqual(Array.from(emptyPools), [])
+  assert.match(printed.pop(), /staked NFTs may be missing.*&lt;img onerror=1&gt;/)
+
+  const loadPools = async (...responses) => ctx.loadCurrentClPools({
+    ethcallProvider: { tryAll: async () => responses.shift() }
+  })
+  assert.equal((await loadPools([null])).length, 0)
+  assert.match(printed.pop(), /staked NFTs may be missing.*pool count/)
+  assert.equal((await loadPools([0])).length, 0)
+  assert.equal(printed.length, 0)
+
+  const pool = '0x0000000000000000000000000000000000000001'
+  const gauge = '0x0000000000000000000000000000000000000002'
+  for (const [addresses, gauges] of [
+    [[pool, null], [gauge]],
+    [[pool, pool], [gauge, null]],
+    [[pool, pool], [gauge]]
+  ]) {
+    const loaded = await loadPools([2], addresses, gauges)
+    assert.deepEqual(Array.from(loaded, row => [row.lpToken, row.gauge]), [[pool, gauge]])
+    assert.match(printed.pop(), /staked NFTs may be missing.*reads failed/)
+    assert.equal(printed.length, 0)
+  }
+  assert.equal((await loadPools([1], [pool], [ethers.constants.AddressZero])).length, 0)
+  assert.equal(printed.length, 0)
 
   // clContract_stake approves when unapproved, preflights, omits hardcoded gasLimit, reloads, and hides loading
   const gaugeAddr = '0x00000000000000000000000000000000000000aa'
@@ -333,7 +362,7 @@ test('robinhood_tetravault when() handles out-of-range lock sentinels and passiv
 
 test('arc_uniswap floatAmount avoids scientific notation and actionRange clamps near maxTick', () => {
   const source = fs.readFileSync(path.join(rootDir, 'src/js/arc_uniswap.js'), 'utf8')
-  const instrumented = source.replace(
+  const instrumented = source.replace(/^import .*$/gm, '').replace(
     'return { start, fatal }',
     'return { start, fatal, floatAmount, bigFloor, actionRange, state }'
   )
@@ -355,6 +384,7 @@ test('arc_uniswap floatAmount avoids scientific notation and actionRange clamps 
     Error,
     RegExp,
     JSON,
+    formatEstimatedAmount,
     require: id => {
       if (id === 'ethers') return { ethers }
       throw new Error('Unexpected require: ' + id)
@@ -365,6 +395,13 @@ test('arc_uniswap floatAmount avoids scientific notation and actionRange clamps 
   vm.runInContext(instrumented, ctx, { filename: 'src/js/arc_uniswap.js' })
   const page = vm.runInContext('UniswapPage', ctx)
 
+  assert.equal(page.floatAmount(1e17, 18), '0.1')
+  assert.equal(page.floatAmount(1.23456789012345678e17, 18), '0.12345679')
+  assert.equal(page.floatAmount(1, 18), '0.000000000000000001')
+  assert.equal(page.floatAmount(1234567.1, 6), '1.234567')
+  assert.equal(page.floatAmount(100000, 6), '0.1')
+  assert.equal(page.floatAmount(0.1, 6), '')
+  assert.equal(page.floatAmount(10, 0), '10')
   const tiny = page.floatAmount(1e11, 18) // 1e-7
   assert.equal(tiny, '0.0000001')
   assert.ok(!/e/i.test(tiny))
@@ -391,6 +428,90 @@ test('arc_uniswap floatAmount avoids scientific notation and actionRange clamps 
   assert.equal(low % 60, 0)
   assert.equal(high % 60, 0)
 })
+
+const walletPages = [
+  ['aero', 'AeroPage'],
+  ['arc_uniswap', 'UniswapPage'],
+  ['arc_uniswap_v4', 'UniswapV4Page'],
+  ['robinhood_equilibra', 'EquilibraPage'],
+  ['robinhood_fables', 'FablesPage'],
+  ['robinhood_giga', 'GigaPage'],
+  ['robinhood_mcdao', 'McDaoPage'],
+  ['robinhood_morpho', 'MorphoPage', 'adoptWallet'],
+  ['robinhood_ramses', 'RamsesPage'],
+  ['robinhood_semi', 'Semi', 'adoptWallet'],
+  ['robinhood_stonkpress', 'StonkPressPage'],
+  ['robinhood_up33', 'Up33', 'adoptWallet'],
+  ['threejane', 'ThreeJanePage']
+]
+
+function mockWallet (account, chainId) {
+  const provider = new EventEmitter()
+  provider.accounts = [account]
+  provider.chainId = chainId
+  provider.request = async ({ method }) => {
+    if (method === 'eth_accounts') return provider.accounts
+    if (method === 'eth_chainId') return provider.chainId
+    throw new Error('Unexpected wallet request: ' + method)
+  }
+  return provider
+}
+
+for (const [file, pageName, adopt = 'adopt'] of walletPages) {
+  test(`${file} keeps the active provider, account and chain when wallets switch`, async () => {
+    const source = fs.readFileSync(path.join(rootDir, `src/js/${file}.js`), 'utf8')
+    const instrumented = source.replace(/^import .*$/gm, '').replace(/^  return \{ start.*$/m, `
+      render = () => {}
+      if (typeof renderPositions === 'function') renderPositions = () => {}
+      if (typeof hydrateWallet === 'function') hydrateWallet = async () => {}
+      if (typeof readPosition === 'function') readPosition = async () => null
+      return { state, adopt: ${adopt} }
+    `)
+    const document = { addEventListener: () => {}, getElementById: () => null }
+    const page = vm.runInNewContext(`${instrumented}\n${pageName}`, {
+      console,
+      document,
+      window: { location: { pathname: '/base/aero/', search: '' } },
+      getSickleChain: () => null,
+      require: id => id === './robinhood_ramses_registry.js' ? require('../src/js/robinhood_ramses_registry.js') : require(id),
+      ...require('../src/js/giga_cl.js')
+    }, { filename: `src/js/${file}.js` })
+
+    const first = mockWallet('0x0000000000000000000000000000000000000001', '0x2')
+    const second = mockWallet('0x0000000000000000000000000000000000000002', '0x3')
+    const adoptProvider = provider => page.adopt(provider, provider.accounts, provider.chainId)
+    await adoptProvider(first)
+    const [staleAccountChange] = first.listeners('accountsChanged')
+    const [staleChainChange] = first.listeners('chainChanged')
+    await adoptProvider(second)
+
+    // Invoke retained callbacks even if the implementation detached them.
+    staleAccountChange(first.accounts)
+    staleChainChange(first.chainId)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(page.state.eip1193, second)
+    assert.equal(page.state.account, second.accounts[0])
+    assert.equal(page.state.walletChain, second.chainId)
+
+    second.accounts = ['0x0000000000000000000000000000000000000003']
+    second.emit('accountsChanged', second.accounts)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(page.state.account, second.accounts[0])
+    second.chainId = '0x4'
+    second.emit('chainChanged', second.chainId)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(page.state.walletChain, second.chainId)
+
+    await adoptProvider(first)
+    assert.equal(first.listenerCount('accountsChanged'), 1)
+    assert.equal(first.listenerCount('chainChanged'), 1)
+    first.accounts = []
+    first.emit('accountsChanged', first.accounts)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(page.state.eip1193, first)
+    assert.equal(page.state.account, null)
+  })
+}
 
 test('aero refreshApprovals tracks duplicate token symbols via data-approve-side and button catches sync throws', async () => {
   const source = fs.readFileSync(path.join(rootDir, 'src/js/aero.js'), 'utf8')
@@ -433,6 +554,7 @@ test('aero refreshApprovals tracks duplicate token symbols via data-approve-side
     Error,
     RegExp,
     JSON,
+    formatEstimatedAmount,
     resolveAeroRewardToken: async () => null,
     clRewards: new ethers.utils.Interface(['function earned(address,uint256[]) view returns (uint256)']),
     encodeClaimEmissions: () => '0x',

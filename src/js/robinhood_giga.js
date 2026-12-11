@@ -29,7 +29,7 @@ const GigaPage = (function () {
   const multiAbi = ['function aggregate3((address target,bool allowFailure,bytes callData)[] calls) view returns((bool success,bytes returnData)[] returnData)']
   const erc20 = new ethers.utils.Interface(erc20Abi); const pair = new ethers.utils.Interface(pairAbi); const cl = new ethers.utils.Interface(clAbi)
   const chef = new ethers.utils.Interface(chefAbi); const clChef = new ethers.utils.Interface(clChefAbi); const controller = new ethers.utils.Interface(controllerAbi); const router = new ethers.utils.Interface(routerAbi); const positions = new ethers.utils.Interface(positionsAbi)
-  const state = { rpc: null, eip1193: null, account: null, walletChain: null, bound: false, tokens: new Map(), classic: [], cl: [], classicFarms: [], clFarms: [], clStakeState: null, giga: null, prices: new Map(), block: null, showZero: false, action: null, actionInfo: null, sending: false, status: '', spinner: null, reownUnsubscribe: null, walletPositions: [] }
+  const state = { rpc: null, eip1193: null, account: null, walletChain: null, boundProviders: new WeakSet(), tokens: new Map(), classic: [], cl: [], classicFarms: [], clFarms: [], clStakeState: null, giga: null, prices: new Map(), block: null, showZero: false, action: null, actionInfo: null, sending: false, status: '', spinner: null, reownUnsubscribe: null, walletPositions: [] }
   const byId = id => document.getElementById(id)
   const lower = value => String(value || '').toLowerCase()
   const short = value => value ? value.slice(0, 6) + '…' + value.slice(-4) : '—'
@@ -244,7 +244,26 @@ const GigaPage = (function () {
       const deposited = staked.map((stake, index) => ({ id: stake.id, token0: stake.position[2], token1: stake.position[3], fee: stake.position[4].toString(), liquidity: stake.position[7], staked: true, pending: decoded[ownedIds.length + index] })); state.walletPositions = direct.concat(deposited)
     } catch (error) { console.warn('Direct CL position read unavailable', errText(error)); state.walletPositions = [] }
   }
-  async function adopt (provider, accounts, walletChain, withWallet) { state.eip1193 = provider; state.account = accounts && accounts[0] ? ethers.utils.getAddress(accounts[0]) : null; state.walletChain = walletChain || state.walletChain; if (provider && state.boundProvider !== provider && provider.on) { state.boundProvider = provider; provider.on('accountsChanged', nextAccounts => adopt(provider, nextAccounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error'))); provider.on('chainChanged', nextChain => adopt(provider, state.account ? [state.account] : [], nextChain).catch(error => setStatus(errText(error), 'error'))) } if (!state.account) { state.walletPositions = []; render(); return false } render(); if (withWallet !== false) { await hydrateWallet(); render() } return true }
+  async function adopt (provider, accounts, walletChain, withWallet) {
+    state.eip1193 = provider
+    state.account = accounts && accounts[0] ? ethers.utils.getAddress(accounts[0]) : null
+    state.walletChain = walletChain || state.walletChain
+    if (provider && typeof provider.on === 'function' && !state.boundProviders.has(provider)) {
+      state.boundProviders.add(provider)
+      provider.on('accountsChanged', nextAccounts => {
+        if (provider !== state.eip1193) return
+        adopt(provider, nextAccounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error'))
+      })
+      provider.on('chainChanged', nextChain => {
+        if (provider !== state.eip1193) return
+        adopt(provider, state.account ? [state.account] : [], nextChain).catch(error => setStatus(errText(error), 'error'))
+      })
+    }
+    if (!state.account) { state.walletPositions = []; render(); return false }
+    render()
+    if (withWallet !== false) { await hydrateWallet(); render() }
+    return true
+  }
   async function restore (withWallet) { const provider = injected(); if (!provider) { state.account = null; state.walletChain = null; render(); return false } try { const result = await Promise.all([provider.request({ method: 'eth_accounts' }), provider.request({ method: 'eth_chainId' })]); if (!result[0] || !result[0][0]) { state.account = null; state.walletChain = result[1]; render(); return false } return adopt(provider, result[0], result[1], withWallet) } catch (error) { state.account = null; render(); return false } }
   async function connectInjected () { const provider = injected(); if (!provider) { setStatus('No injected wallet.', 'error'); return } const accounts = await provider.request({ method: 'eth_requestAccounts' }); const walletChain = await provider.request({ method: 'eth_chainId' }); await adopt(provider, accounts, walletChain); setStatus(correctChain() ? '' : 'Switch to Robinhood Chain.', correctChain() ? '' : 'error') }
   async function connectOther () { const reown = await import('./config.js'); if (!reown.REOWN_PROJECT_ID) throw new Error('Optional wallet support is unavailable.'); const kit = reown.createAppKitInstance(); if (!kit) throw new Error('Optional wallet support is unavailable.'); const onAccount = async account => { if (!account || !account.isConnected) return; const provider = await kit.getWalletProvider(); await adopt(provider, await provider.request({ method: 'eth_accounts' }), await provider.request({ method: 'eth_chainId' })); if (state.reownUnsubscribe) { state.reownUnsubscribe(); state.reownUnsubscribe = null } }; if (kit.getAddress && kit.getAddress()) return onAccount({ isConnected: true }); if (!state.reownUnsubscribe && kit.subscribeAccount) state.reownUnsubscribe = kit.subscribeAccount(value => onAccount(value).catch(error => setStatus(errText(error), 'error'))); await kit.open() }
