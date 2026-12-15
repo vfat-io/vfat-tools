@@ -57,6 +57,51 @@ const UINT_RE = /^[1-9][0-9]{0,76}$/u
 const MAX_SLIPPAGE_BPS = 500
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 15000
 
+// KyberSwap answers 403/429 (x-ratelimit-limit 20 per 10 s) and sometimes 5xx under load; the same call
+// succeeds moments later. One swap-quote request may retry at most SWAP_MAX_RETRIES times in total (routes and
+// route/build share the budget), waiting at most SWAP_MAX_WAIT_MS in total and SWAP_MAX_DELAY_MS per wait. The
+// browser gives up after 20 s (SWAP_QUOTE_TIMEOUT_MS in src/js/sickle/swap.js), so no backoff starts once the
+// request is older than SWAP_RETRY_DEADLINE_MS.
+const SWAP_MAX_RETRIES = 3
+const SWAP_MAX_WAIT_MS = 6000
+const SWAP_MAX_DELAY_MS = 3000
+const SWAP_BASE_DELAY_MS = 500
+const SWAP_RETRY_DEADLINE_MS = 12000
+const SWAP_BUSY_MESSAGE = 'Swap service is busy, please try again'
+
+function isTransientStatus(status) {
+  return status === 403 || status === 429 || status >= 500
+}
+
+// Seconds from retry-after / x-ratelimit-reset-after, as ms; null when absent or not a number.
+function upstreamDelayHintMs(resp) {
+  for (const name of ['retry-after', 'x-ratelimit-reset-after']) {
+    const raw = resp?.headers?.get?.(name)
+    if (raw == null || raw.trim() === '') continue
+    const v = Number(raw)
+    if (Number.isFinite(v) && v >= 0) return v * 1000
+  }
+  return null
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason || Object.assign(new Error('Client disconnected'), { name: 'AbortError' }))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason || Object.assign(new Error('Client disconnected'), { name: 'AbortError' }))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 // Merkl rewards, for claiming a Sickle's pending Merkl rewards without vfat's backend.
 const MERKL_API_URL = 'https://api.merkl.xyz/v4/users'
 const MERKL_MAX_BYTES = 2 * 1024 * 1024
@@ -142,6 +187,8 @@ export function createProxyHandler(options = {}) {
   const alchemyApiKey = env.ALCHEMY_API_KEY || ''
   const kyberClientId = env.KYBER_CLIENT_ID || 'vfat-tools'
   const merklApiKey = env.MERKL_API_KEY || ''
+  const sleep = options.sleep || sleepAbortable
+  const random = options.random || Math.random
 
   async function fetchUpstream(clientAbort, targetUrl, init = {}, readMode = 'json') {
     if (clientAbort.signal.aborted) {
@@ -373,6 +420,30 @@ export function createProxyHandler(options = {}) {
         }
 
         const headers = { accept: 'application/json', 'x-client-id': kyberClientId }
+        // One call to Kyber, retried while it answers with a transient status (see SWAP_MAX_RETRIES).
+        // Returns the last answer; `transient` is set when it is still a transient failure.
+        const startedAt = Date.now()
+        let retriesLeft = SWAP_MAX_RETRIES
+        let waitLeftMs = SWAP_MAX_WAIT_MS
+        const kyberCall = async (targetUrl, init) => {
+          for (;;) {
+            const answer = await fetchUpstream(clientAbort, targetUrl, init, 'json')
+            if (!isTransientStatus(answer.resp.status)) return answer
+            const hint = upstreamDelayHintMs(answer.resp)
+            const backoff = SWAP_BASE_DELAY_MS * 2 ** (SWAP_MAX_RETRIES - retriesLeft)
+            const delay = Math.min(
+              (hint ?? backoff) + Math.floor(random() * 250),
+              SWAP_MAX_DELAY_MS,
+              waitLeftMs
+            )
+            if (retriesLeft <= 0 || delay <= 0 || Date.now() - startedAt + delay > SWAP_RETRY_DEADLINE_MS) {
+              return { ...answer, transient: true }
+            }
+            retriesLeft--
+            waitLeftMs -= delay
+            await sleep(delay, clientAbort.signal)
+          }
+        }
         // A route can go stale between routes and route/build ("quoted amount is smaller than estimated"),
         // so a failed build re-fetches the routes and builds again, up to 2 extra attempts.
         const routes = new URL(`${KYBER_API_URL}/${slug}/api/v1/routes`)
@@ -384,12 +455,11 @@ export function createProxyHandler(options = {}) {
         let built
         for (let attempt = 0; attempt < 3; attempt++) {
           if (clientAbort.signal.aborted || res.destroyed) return
-          const { resp: routesResp, json: routesJson } = await fetchUpstream(
-            clientAbort,
-            routes.toString(),
-            { headers },
-            'json'
-          )
+          const { resp: routesResp, json: routesJson, transient: routesBusy } = await kyberCall(routes.toString(), { headers })
+          if (routesBusy) {
+            sendJson(res, 503, { error: SWAP_BUSY_MESSAGE })
+            return
+          }
           routeSummary = routesJson?.data?.routeSummary
           if (!routesResp.ok || !routeSummary) {
             sendJson(res, 502, { error: `No swap route (${routesJson?.message || routesResp.status})` })
@@ -397,16 +467,18 @@ export function createProxyHandler(options = {}) {
           }
 
           if (clientAbort.signal.aborted || res.destroyed) return
-          const { resp: buildResp, json: buildJson } = await fetchUpstream(
-            clientAbort,
+          const { resp: buildResp, json: buildJson, transient: buildBusy } = await kyberCall(
             `${KYBER_API_URL}/${slug}/api/v1/route/build`,
             {
               method: 'POST',
               headers: { ...headers, 'content-type': 'application/json' },
               body: JSON.stringify({ routeSummary, sender, recipient: sender, slippageTolerance: slippageBps }),
-            },
-            'json'
+            }
           )
+          if (buildBusy) {
+            sendJson(res, 503, { error: SWAP_BUSY_MESSAGE })
+            return
+          }
           built = buildJson?.data
           if (buildResp.ok && built?.data && built?.routerAddress) break
           if (attempt === 2) {
