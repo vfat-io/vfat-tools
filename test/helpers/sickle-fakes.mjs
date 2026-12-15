@@ -26,10 +26,12 @@ const CURRENT_TICK = -194000
 const SQRT_PRICE = getSqrtRatioAtTick(CURRENT_TICK)
 
 // USD price and decimals of the tokens the fake aggregator knows.
+// (WETH is worth what the fake pool's price says, 1.0001^-194000 USDC per WETH: balancing swaps are held to the pool price.)
+const WETH_USD = 3759.311287
 const MARKET = {
-  [WETH]: { usd: 3000, decimals: 18 },
-  [NATIVE]: { usd: 3000, decimals: 18 },
-  '0x4200000000000000000000000000000000000006': { usd: 3000, decimals: 18 },
+  [WETH]: { usd: WETH_USD, decimals: 18 },
+  [NATIVE]: { usd: WETH_USD, decimals: 18 },
+  '0x4200000000000000000000000000000000000006': { usd: WETH_USD, decimals: 18 },
   [USDC]: { usd: 1, decimals: 6 },
   [ARB]: { usd: 0.5, decimals: 18 },
   [CAKE]: { usd: 1.3, decimals: 18 },
@@ -68,6 +70,7 @@ const abi = [
  *  merkl                - the proxy's answer: array of { token, amount (cumulative), proofs }, or a number (HTTP status of a failure)
  *  claimed              - { [token]: bigint } already claimed on the distributor; `claimedFails` makes the read revert
  *  txReverts            - (to, data) => boolean: whether an eth_call of the action reverts
+ *  feeTier              - the pool's fee tier (default 500)
  *  requests             - log of every proxy request URL
  */
 export function createWorld() {
@@ -102,7 +105,7 @@ export function createWorld() {
       switch (functionName) {
         case 'positions': {
           const word = n => BigInt.asUintN(256, BigInt(n))
-          return result([0n, 0n, word(WETH), word(USDC), 500n, word(state.tickLower), word(state.tickUpper), state.liquidity, 0n, 0n, 0n, 0n])
+          return result([0n, 0n, word(WETH), word(USDC), BigInt(state.feeTier ?? 500), word(state.tickLower), word(state.tickUpper), state.liquidity, 0n, 0n, 0n, 0n])
         }
         case 'ownerOf': return result(state.holder)
         case 'collect': return result(state.fees)

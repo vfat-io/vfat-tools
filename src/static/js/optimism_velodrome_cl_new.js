@@ -3516,7 +3516,8 @@ async function main() {
   const pool_calls = [...Array(length).keys()].map(i => VELO_VOTER.pools(i))
   const pools = await App.ethcallProvider.all(pool_calls)
 
-  const VELO_FACTORY_ADDRESS_V3 = '0xCc0bDDB707055e04e497aB22a59c2aF4391cd12F'
+  // The CL factory of the new position manager (0xf7f8…): the old factory (0xCc0b…) only knows the pools of the old one, so none of the new gauges was listed
+  const VELO_FACTORY_ADDRESS_V3 = '0xe13Dd1fbA721Aa81a1826D9523AC9BC7d260c879'
   const VELO_FACTORY_V3 = new ethcall.Contract(VELO_FACTORY_ADDRESS_V3, VELO_V3_FACTORY_ABI)
 
   const is_v3_pool_calls = pools.map(p => VELO_FACTORY_V3.isPair(p))

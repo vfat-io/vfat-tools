@@ -69,6 +69,11 @@ const ZAP_IMPACT_TOLERANCE_PER_MILLE = 5n
 
 const Q192 = 1n << 192n
 
+// The most a balancing swap (a zap-in's or a reward swap into the pool tokens) may lose against the fair price, in percent: the pool
+// price for a pool-token pair (beyond the position's pool fee), the aggregator's USD values for any other token. A route over it is
+// skipped; with none left the build refuses. Exits and claims to one token are not held to it.
+export const MAX_BALANCING_SWAP_LOSS_PCT = 3
+
 // When an exit's swaps fail, the quote API retries with smaller swap inputs (protectedNftWithdrawalQuote).
 const SWAP_INPUT_RETRY_SCALES_BPS = [9700, 9500, 9000]
 const ONE_TICK_SWAP_INPUT_SCALE_BPS = 9000
@@ -136,6 +141,7 @@ const FAMILIES = {
  *             and no fees are simulated. No profile needs it today (held configs use lpFeesShare >= 0.9).
  *  quoter   - Uniswap QuoterV2: it prices a swap against the position's pool, so a zap-in into a thin pool can
  *             account for the price its own swap moves. Without one, the zap-in is sized from the aggregator's quote only.
+ *  quoterKey - 'tickSpacing' when the quoter selects the pool by tick spacing instead of fee (Ramses / Shadow). Default: fee.
  */
 const UNVERIFIED = { held: false, staked: false }
 const HELD = { held: true, staked: false }
@@ -199,7 +205,8 @@ const PROFILES = {
     '0x743e03cceb4af2efa3cc76838f6e8b50b63f184c': univ3, // Uniswap
     // Shadow: its gauge rewards accrue while the Sickle holds the NFT and only the holder can claim them, so every Shadow build goes
     // through the pool's gauge when there is one (kind 'shadow'); there is no held build without it.
-    '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406': { ...ramsesV3, staked: SHADOW_STAKED }, // Shadow
+    // The quoter matters: Shadow's pools can be thin enough for a zap-in swap to move the price out of the new range.
+    '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406': { ...ramsesV3, quoter: '0x219b7adebc0935a3ec889a148c6924d51a07535a', quoterKey: 'tickSpacing', staked: SHADOW_STAKED }, // Shadow
   },
   999: {
     '0x6eda206207c09e5428f281761ddc0d300851fbc8': univ3, // Hyperswap
@@ -279,6 +286,30 @@ function positionKind(chainId, poolData) {
   // Held (unstaked) NFTs: pages pass the pool as the staking address. Other farms are other families.
   return staking === pool && enabled(false) ? { profile, kind: 'held' } : null
 }
+
+// Ramses / Shadow's QuoterV2 selects the pool by tick spacing.
+const TICK_SPACING_QUOTER_ABI = [{
+  name: 'quoteExactInputSingle',
+  type: 'function',
+  stateMutability: 'nonpayable',
+  inputs: [{
+    name: 'params',
+    type: 'tuple',
+    components: [
+      { name: 'tokenIn', type: 'address' },
+      { name: 'tokenOut', type: 'address' },
+      { name: 'amountIn', type: 'uint256' },
+      { name: 'tickSpacing', type: 'int24' },
+      { name: 'sqrtPriceLimitX96', type: 'uint160' },
+    ],
+  }],
+  outputs: [
+    { name: 'amountOut', type: 'uint256' },
+    { name: 'sqrtPriceX96After', type: 'uint160' },
+    { name: 'initializedTicksCrossed', type: 'uint32' },
+    { name: 'gasEstimate', type: 'uint256' },
+  ],
+}]
 
 const QUOTER_ABI = [{
   name: 'quoteExactInputSingle',
@@ -677,26 +708,31 @@ export async function buildCompound({ slippageBps = DEFAULT_SLIPPAGE_BPS, addSli
       return { zap, data: callData(ctx, 'compound', [nftPosition(ctx, claims), compoundParams, ctx.staked ? false : ctx.profile.inPlaceUpdate, finalSweep(ctx, [...claimableTokens(ctx), ...claims.map(c => c.token)])]) }
     }
 
-    const primary = await make()
+    // Candidates in order: the plain build, smaller balancing swaps, then routes around the position's pool. One that loses too much
+    // on its swaps (balancingSwapLoss) is skipped like one whose simulation reverts.
+    const skipped = new Skipped()
+    const primary = await skipped.try(() => make())
     // A stale Merkl proof reverts the whole compound whatever the swaps: settle that before the swap-shrinking retries.
-    const bare = await withoutStaleMerkl(ctx, account, primary.data, async () => (await make()).data)
-    if (bare !== primary.data) return bare
-    if (!account || primary.zap.routes.length === 0 || await succeeds(ctx, account, primary.data)) return primary.data
+    if (primary) {
+      const bare = await withoutStaleMerkl(ctx, account, primary.data, async () => (await make()).data)
+      if (bare !== primary.data) return bare
+      if (!account || primary.zap.routes.length === 0 || await succeeds(ctx, account, primary.data)) return primary.data
+    }
 
     // As exits and rebalances: the add's minimums can miss when the price moves under the swaps. Retry with smaller balancing swaps.
-    const baseSwapAmount = primary.zap.ownRoutes[0]?.amountIn
+    const baseSwapAmount = primary ? primary.zap.ownRoutes[0]?.amountIn : skipped.route?.amountIn
     for (const scale of SWAP_INPUT_RETRY_SCALES_BPS) {
-      console.log(`Compound simulation failed; retrying with swap inputs at ${scale / 100}%`)
-      const candidate = await make(scale, baseSwapAmount)
-      if (await succeeds(ctx, account, candidate.data)) return candidate.data
+      console.log(`Compound ${primary ? 'simulation failed' : 'swap loses too much'}; retrying with swap inputs at ${scale / 100}%`)
+      const candidate = await skipped.try(() => make(scale, baseSwapAmount))
+      if (candidate && (!account || await succeeds(ctx, account, candidate.data))) return candidate.data
     }
     // The swaps run after the claim: a route through this position's own pool moves the price the add is made at.
     for (const scale of [undefined, ...SWAP_INPUT_RETRY_SCALES_BPS]) {
       console.log(`Compound simulation failed; retrying without the position's pool${scale ? ` at ${scale / 100}%` : ''}`)
-      const candidate = await make(scale, undefined, true)
-      if (await succeeds(ctx, account, candidate.data)) return candidate.data
+      const candidate = await skipped.try(() => make(scale, undefined, true))
+      if (candidate && (!account || await succeeds(ctx, account, candidate.data))) return candidate.data
     }
-    throw new Error('Compound simulation failed at every swap size; not sending.')
+    throw skipped.error ?? new Error('Compound simulation failed at every swap size; not sending.')
   }, { simulates: true })
 }
 
@@ -769,27 +805,31 @@ export async function buildRebalance({ minPricePercentage, maxPricePercentage, s
     const build = (swapInputScaleBps, baseSwapAmount, avoidPool) => make(planned, swapInputScaleBps, baseSwapAmount, avoidPool)
 
     // The zap-in swaps are quoted against the pool before this NFT's liquidity is removed: simulate, and shrink them if it reverts.
-    const primary = await build()
+    // A candidate that loses too much on its swaps (balancingSwapLoss) is skipped like one whose simulation reverts.
+    const skipped = new Skipped()
+    const primary = await skipped.try(() => build())
     // A stale Merkl proof reverts the whole rebalance whatever the swaps: settle that before the swap-shrinking retries.
-    const bare = await withoutStaleMerkl(ctx, account, primary.data, async () => (await make(await plan())).data)
-    if (bare !== primary.data) return bare
-    if (!account || primary.zap.routes.length === 0 || await succeeds(ctx, account, primary.data)) return primary.data
+    if (primary) {
+      const bare = await withoutStaleMerkl(ctx, account, primary.data, async () => (await make(await plan())).data)
+      if (bare !== primary.data) return bare
+      if (!account || primary.zap.routes.length === 0 || await succeeds(ctx, account, primary.data)) return primary.data
+    }
 
-    const baseSwapAmount = primary.zap.routes[0]?.amountIn
+    const baseSwapAmount = primary ? primary.zap.routes[0]?.amountIn : skipped.route?.amountIn
     for (const scale of SWAP_INPUT_RETRY_SCALES_BPS) {
-      console.log(`Rebalance simulation failed; retrying with swap inputs at ${scale / 100}%`)
-      const candidate = await build(scale, baseSwapAmount)
-      if (await succeeds(ctx, account, candidate.data)) return candidate.data
+      console.log(`Rebalance ${primary ? 'simulation failed' : 'swap loses too much'}; retrying with swap inputs at ${scale / 100}%`)
+      const candidate = await skipped.try(() => build(scale, baseSwapAmount))
+      if (candidate && (!account || await succeeds(ctx, account, candidate.data))) return candidate.data
     }
 
     // The swaps run after the withdrawal, so a route through this position's own pool breaks when the NFT was most of
     // that pool's liquidity (the quote API prices the zap-in without the liquidity being removed): route around the pool.
     for (const scale of [undefined, ...SWAP_INPUT_RETRY_SCALES_BPS]) {
       console.log(`Rebalance simulation failed; retrying without the position's pool${scale ? ` at ${scale / 100}%` : ''}`)
-      const candidate = await build(scale, undefined, true)
-      if (await succeeds(ctx, account, candidate.data)) return candidate.data
+      const candidate = await skipped.try(() => build(scale, undefined, true))
+      if (candidate && (!account || await succeeds(ctx, account, candidate.data))) return candidate.data
     }
-    throw new Error('Rebalance simulation failed at every swap size; not sending.')
+    throw skipped.error ?? new Error('Rebalance simulation failed at every swap size; not sending.')
   }, { simulates: true })
 }
 
@@ -1058,6 +1098,40 @@ function zapInParams(ctx, state, zap, tokenId, tickLower, tickUpper) {
   }
 }
 
+// How much a balancing swap loses against the fair price, in percent beyond the fees: against the pool price when both tokens are the
+// pool's (no USD feed needed, the pool's fee is not a loss), else against the aggregator's USD values. null: it can't be judged
+// (a dust swap, or no USD values), which passes.
+export function balancingSwapLoss(ctx, state, route) {
+  if (typeof route.amountInUsd === 'number' && route.amountInUsd < MAX_SKIPPED_ZAP_SWAP_USD) return null
+  const [token0, token1] = ctx.tokens
+  const poolPair = [token0, token1].includes(route.tokenIn) && [token0, token1].includes(route.tokenOut) && route.tokenIn !== route.tokenOut
+  let lossPct
+  if (poolPair) {
+    const sc = state.sqrtPriceX96
+    const fair = route.tokenIn === token0 ? route.amountIn * sc * sc / Q192 : route.amountIn * Q192 / (sc * sc)
+    if (fair <= 0n) return null
+    // The pool's fee, in percent (fee 3000 is 0.3%), is what a normal swap pays.
+    lossPct = Number((fair - route.amountOut) * 1000000n / fair) / 10000 - Number(state.fee ?? 0) / 10000
+  } else {
+    const { amountInUsd, amountOutUsd } = route
+    if (!(typeof amountInUsd === 'number' && amountInUsd > 0 && typeof amountOutUsd === 'number' && Number.isFinite(amountOutUsd))) return null
+    lossPct = (amountInUsd - amountOutUsd) / amountInUsd * 100
+  }
+  return lossPct
+}
+
+// Refuses (an error the page shows, which must not fall back to the SDK) a balancing swap that loses more than the limit.
+// The build's candidate loops catch it by its code, skip that candidate and try the next.
+function assertFairSwap(ctx, state, route) {
+  const lossPct = balancingSwapLoss(ctx, state, route)
+  if (lossPct === null || lossPct <= MAX_BALANCING_SWAP_LOSS_PCT) return
+  const usd = typeof route.amountInUsd === 'number' && typeof route.amountOutUsd === 'number' ? ` ($${route.amountInUsd.toFixed(2)} in, $${route.amountOutUsd.toFixed(2)} out)` : ''
+  throw Object.assign(
+    new Error(`The swap this needs would lose about ${lossPct.toFixed(1)}% against the fair price${usd}. Try a different range, or exit the position instead.`),
+    { code: 'SWAP_LOSS', userFacing: true, lossPct, route },
+  )
+}
+
 // Swap part of the two pool-token inputs so they match the token ratio of [tickLower, tickUpper] at the pool
 // price, and size the add's minimums. The quote API gets this from vfat's own router (/v4/zap-in), which we
 // can't use, so the ratio is solved here (pool-liquidity-math: univ3UnitAmountsRatio / splitAmountByRatio) and the
@@ -1144,6 +1218,8 @@ export async function planZapIn(ctx, state, inputs, tickLower, tickUpper, slippa
     if (!dust(e)) throw e
     console.warn(`Skipping a dust zap-in swap the aggregator can't price: ${e.message}`)
   }
+
+  for (const r of routes) assertFairSwap(ctx, state, r)
 
   // The inventory each leg is minted from: what is kept, plus the swap's guaranteed minimum output.
   // (`inputs` already hold what the reward swaps return; only their guaranteed minimum is spent on the add.)
@@ -1237,6 +1313,7 @@ async function planRewardSwaps(ctx, state, inputs, rewards, tickLower, tickUpper
       used.push(...legs)
     }
     for (const { i, route } of used) {
+      assertFairSwap(ctx, state, route)
       routes.push(route)
       inventory[i] += route.amountOut
     }
@@ -1267,14 +1344,15 @@ async function quoteWithPoolImpact(ctx, state, { sellIndex, inputs, sa, sb, amou
   if (!quoter) return null
   const sc = state.sqrtPriceX96
   const tokenIn = ctx.tokens[sellIndex]
+  const byTickSpacing = ctx.profile.quoterKey === 'tickSpacing'
   const priced = async volume => {
     if (volume <= 0n) return { out: 0n, sqrtAfter: sc }
     try {
       const { result } = await ctx.client.simulateContract({
         address: quoter,
-        abi: QUOTER_ABI,
+        abi: byTickSpacing ? TICK_SPACING_QUOTER_ABI : QUOTER_ABI,
         functionName: 'quoteExactInputSingle',
-        args: [{ tokenIn, tokenOut: ctx.tokens[1 - sellIndex], amountIn: volume, fee: state.fee, sqrtPriceLimitX96: 0n }],
+        args: [{ tokenIn, tokenOut: ctx.tokens[1 - sellIndex], amountIn: volume, ...(byTickSpacing ? { tickSpacing: state.tickSpacing } : { fee: state.fee }), sqrtPriceLimitX96: 0n }],
       })
       return { out: result[0], sqrtAfter: result[1] }
     } catch (e) {
@@ -1379,6 +1457,22 @@ export function planRemoval(base, { slippageBps = DEFAULT_REMOVAL_SLIPPAGE_BPS, 
 function applySlippagePct(amount, pct) {
   const clamped = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0))
   return amount * BigInt(Math.floor(10000 - clamped * 100)) / 10000n
+}
+
+// The candidates of a build that were skipped for losing too much on their balancing swaps (assertFairSwap): the least bad one's error
+// is what the build throws when no candidate is left.
+class Skipped {
+  async try(build) {
+    try {
+      return await build()
+    } catch (e) {
+      if (e.code !== 'SWAP_LOSS') throw e
+      console.warn('Skipping a candidate:', e.message)
+      if (!this.error || e.lossPct < this.error.lossPct) this.error = e
+      this.route = this.route ?? e.route
+      return null
+    }
+  }
 }
 
 async function succeeds(ctx, account, data) {
@@ -1687,7 +1781,7 @@ async function buildWithMerkl({ chainId, poolData, nftId, provider, account, onN
     data = await build(ctx)
   } catch (e) {
     // A swap service failure is not Merkl's: building without the claim would only hide it (and drop the claim for nothing).
-    if (isTransientSwapError(e)) throw e
+    if (isTransientSwapError(e) || e.userFacing) throw e
     console.warn('Building the action with the Merkl claim failed, building it without:', e)
     ctx.merkl = []
     const bare = await build(ctx)
