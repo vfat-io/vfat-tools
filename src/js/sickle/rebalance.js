@@ -100,7 +100,7 @@ Proceed with rebalance?`
           onNotice: notifyUser
         })
       } catch (error) {
-        if (!window.Sickle?.NftPool) throw error
+        if (error?.userFacing || !window.Sickle?.NftPool) throw error
         console.warn('Local rebalance build failed, falling back to the Sickle SDK:', error)
       }
     }

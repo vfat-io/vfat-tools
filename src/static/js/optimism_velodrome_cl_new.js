@@ -3809,6 +3809,30 @@ async function printVelodromePool(App, info, chain = 'eth', customURLs) {
           _print_link(`Compound, ${earnings.toFixed(6)} ($${formatMoney(earningsUsd)})`, () => sickle_compound(position.nftId))
         }
       }
+      // Without ?api=true (no Sickle SDK): the actions built locally, without the quote API
+      if (window.SickleLocal) {
+        const localPoolData = { stakingAddress: info.stakingAddress, poolAddress: info.stakeTokenAddress, nftManagerAddress: NFT_POSITION_MANAGER_ADDRESS, tickSpacing: Number(info.poolTickSpacing) || 1 }
+        const bounds = position.positionData
+        const hasRange = bounds?.tickLower !== undefined && bounds?.tickUpper !== undefined && info.poolSlot0
+        const inRange = hasRange && info.poolSlot0.tick >= bounds.tickLower && info.poolSlot0.tick < bounds.tickUpper
+        const rewardsText = `${earnings.toFixed(6)} ($${formatMoney(earningsUsd)})`
+        const localLinks = window.SickleLocal.localLinks(10, localPoolData, position.nftId, {
+          hasLiquidity: position.amount0 > 0 || position.amount1 > 0,
+          hasRewards: earnings > 0,
+          range: hasRange ? { tickLower: bounds.tickLower, tickUpper: bounds.tickUpper, currentTick: info.poolSlot0.tick } : undefined,
+          labels: {
+            exitUnderlying: `Exit to Underlying (${position.amount0.toFixed(4)} ${info.token0Symbol} + ${position.amount1.toFixed(4)} ${info.token1Symbol})`,
+            exitToken: `Exit to 'ETH'`,
+            claimToken: `Claim Rewards to ETH, ${rewardsText}`,
+            rebalance: `Rebalance (${inRange ? '✅ In Range' : '⚠️ Out of Range'})`,
+            compound: `Compound, ${rewardsText}`,
+          },
+        })
+        for (const link of localLinks) {
+          index < info.nftPositions.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
+          _print_link(link.label, link.run)
+        }
+      }
     } else {
       index < info.nftPositions.length - 1 ? _print_inline(`|    `) : _print_inline(`     `)
       _print_link(`Withdraw NFT`, () => unstake(position.nftId))

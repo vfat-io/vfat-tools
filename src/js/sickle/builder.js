@@ -12,7 +12,7 @@
  * FarmRouteWorkflows plan them.
  */
 
-import { createPublicClient, custom, encodeAbiParameters, encodeFunctionData, formatEther, zeroAddress } from 'viem'
+import { createPublicClient, custom, encodeAbiParameters, encodeFunctionData, zeroAddress } from 'viem'
 import { NFT_FARM_STRATEGY_ABI, NFT_SETTINGS_REGISTRY_ABI } from './nft-farm-strategy-abi.js'
 import { getSickleChain } from './chains.js'
 import { NATIVE_TOKEN, DEFAULT_SLIPPAGE_BPS, canSwapLocally, quoteSwap, dustValueUsd, swapParams, isUnswappable, isTransientSwapError } from './swap.js'
@@ -126,7 +126,7 @@ const FAMILIES = {
  *             { gauge: { voter, rewardToken } }: Slipstream gauges, one per pool, that take the NFT in custody. The pages pass
  *               the gauge as the staking address and no pid. `voter` is the Voter of the manager's pool factory (read from the CLFactory
  *               that vfat-api's config names), the root of trust for a gauge: the page's own gauge is never taken at its word
- *             { shadow: { voter, poolFactory, rewardToken, x33, shadow } }: Shadow (Ramses V3): the NFT stays with the Sickle while
+ *             { shadow: { voter, poolFactory, rewardToken, shadow } }: Shadow (Ramses V3): the NFT stays with the Sickle while
  *               the pool's gauge pays its holder, so the gauge is the farm whenever the pool has one (the page's staking address, the pool
  *               or the gauge, is not trusted). Held and staked are not told apart: a held build would skip the gauge's rewards
  *  inPlaceUpdate - compound's third argument: the farm config's inPlaceUpdate for a held NFT (vfat-api
@@ -139,6 +139,8 @@ const FAMILIES = {
  */
 const UNVERIFIED = { held: false, staked: false }
 const HELD = { held: true, staked: false }
+const STAKED = { held: false, staked: true }
+const HELD_AND_STAKED = { held: true, staked: true }
 const univ3 = { family: 'univ3', verified: UNVERIFIED, inPlaceUpdate: true }
 const slipstream = { family: 'slipstream', verified: UNVERIFIED, inPlaceUpdate: true }
 const ramsesV3 = { family: 'ramsesV3', verified: UNVERIFIED, inPlaceUpdate: true }
@@ -155,13 +157,12 @@ const VELODROME_VOTER = '0x41c914ee0c7e1a5edcd0295623e6dc557b5abf3c'
 const VELO = '0x9560e827af36c94d2ac33a39bce1fe78631088db'
 const slipstreamGauge = (voter, rewardToken, profile = slipstream) => ({ ...profile, staked: { gauge: { voter, rewardToken } } })
 
-// Shadow's gauge rewards: xSHADOW (the config's rewardToken) is claimed as x33 (or SHADOW while x33 is locked), see convertShadowRewards.
+// Shadow's gauge rewards: xSHADOW (the config's rewardToken) is paid as SHADOW at half, see convertShadowRewards.
 const SHADOW_STAKED = {
   shadow: {
     voter: '0x9f59398d0a397b2eeb8a6123a6c7295cb0b0062d',
     poolFactory: '0xcd2d0637c94fe77c2896bbcbb174ceffb08de6d7',
     rewardToken: '0x5050bc082ff4a74fb6b0b04385defddb114b2424',
-    x33: '0x3333111a391cc08fa51353e9195526a70b333333',
     shadow: '0x3333b97138d4b086720b5ae8a7844b1345a33333',
   },
 }
@@ -176,12 +177,12 @@ const PROFILES = {
   10: {
     '0xc36442b4a4522e871399cd717abdd847ab11fe88': { ...univ3, verified: HELD }, // Uniswap
     '0xbb5dfe1380333cee4c2eebd7202c80de2256adf4': slipstream, // Velodrome
-    '0x416b433906b1b72fa758e166e239c43d68dc6f29': slipstreamGauge(VELODROME_VOTER, VELO), // Velodrome
-    '0xf7f8ccce99ca2896ec75d3a399d152db96808399': slipstreamGauge(VELODROME_VOTER, VELO), // Velodrome
+    '0x416b433906b1b72fa758e166e239c43d68dc6f29': slipstreamGauge(VELODROME_VOTER, VELO, { ...slipstream, verified: HELD_AND_STAKED }), // Velodrome
+    '0xf7f8ccce99ca2896ec75d3a399d152db96808399': slipstreamGauge(VELODROME_VOTER, VELO, { ...slipstream, verified: STAKED }), // Velodrome
   },
   56: {
     '0x7b8a01b39d58278b5de7e48c8449c9f4f5170613': { ...univ3, verified: HELD }, // Uniswap
-    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': pancake('0x556b9306565093c855aea9ae92a594704c2cd59e', '0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82'), // Pancake
+    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': { ...pancake('0x556b9306565093c855aea9ae92a594704c2cd59e', '0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82'), verified: STAKED }, // Pancake
     '0xf8c30c3c362941c23025f2ea30b066a73c982f63': slipstream, // Topaz
   },
   137: {
@@ -208,12 +209,12 @@ const PROFILES = {
     '0xcc9e3991360229fd13694022b9456d371f1a2568': slipstream, // Hybra new
   },
   8453: {
-    '0x827922686190790b37229fd06084350e74485b72': slipstreamGauge(AERODROME_VOTER, AERO, { ...slipstream, verified: HELD }), // Aerodrome
+    '0x827922686190790b37229fd06084350e74485b72': slipstreamGauge(AERODROME_VOTER, AERO, { ...slipstream, verified: HELD_AND_STAKED }), // Aerodrome
     '0xc741beb2156827704a1466575cca1cbf726a1178': slipstream, // Aerodrome
     '0xe1f8cd9ac4e4a65f54f38a5cdafca44f6dd68b53': slipstreamGauge(AERODROME_VOTER, AERO, { ...slipstream, verified: HELD }), // Aerodrome new
     '0xde151d5c92bfaa288db4b67c21cd55d5826bcc93': univ3, // BaseSwap
     '0x80c7dd17b01855a6d2347444a0fcc36136a314de': univ3, // Sushi
-    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': pancake('0xc6a2db661d5a5690172d8eb0a7dea2d3008665a3', '0x3055913c90fcc1a6ce9a358911721eeb942013a1'), // Pancake
+    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': { ...pancake('0xc6a2db661d5a5690172d8eb0a7dea2d3008665a3', '0x3055913c90fcc1a6ce9a358911721eeb942013a1'), verified: STAKED }, // Pancake
     '0x03a520b32c04bf3beef7beb72e919cf822ed34f1': univ3, // Uniswap
     '0x1409a523f5be27989af9321cc0ec1d441aca6d9b': univ3, // 9mm
     '0x9475d90bcaffdad562c2146fc88cbe39d3aad094': univ3, // Omni
@@ -223,7 +224,7 @@ const PROFILES = {
   },
   42161: {
     '0xc36442b4a4522e871399cd717abdd847ab11fe88': { family: 'univ3', verified: HELD, inPlaceUpdate: true, quoter: '0x61ffe014ba17989e743c5f6cb21bf9697530b21e' }, // Uniswap
-    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': { ...pancake('0x5e09acf80c0296740ec5d6f643005a4ef8daa694', '0x1b896893dfc86bb67cf57767298b9073d2c1ba2c'), verified: HELD }, // Pancake
+    '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': { ...pancake('0x5e09acf80c0296740ec5d6f643005a4ef8daa694', '0x1b896893dfc86bb67cf57767298b9073d2c1ba2c'), verified: HELD_AND_STAKED }, // Pancake
     '0xf0cbce1942a68beb3d1b73f0dd86c8dcc363ef49': { ...univ3, verified: HELD }, // Sushi
     '0x00c7f3082833e796a5b3e4bd59f6642ff44dcd15': { ...algebraV1, verified: HELD }, // Camelot
   },
@@ -442,6 +443,7 @@ const CONNECTOR_LENS_ABI = [{
 // Slipstream (Aerodrome, Velodrome): a pool's Voter knows its gauges; a gauge knows its NFT manager, its reward and the NFTs staked by an account.
 const VOTER_ABI = [
   { name: 'isGauge', type: 'function', stateMutability: 'view', inputs: [{ name: '', type: 'address' }], outputs: [{ name: '', type: 'bool' }] },
+  { name: 'isAlive', type: 'function', stateMutability: 'view', inputs: [{ name: '', type: 'address' }], outputs: [{ name: '', type: 'bool' }] },
   { name: 'poolForGauge', type: 'function', stateMutability: 'view', inputs: [{ name: '', type: 'address' }], outputs: [{ name: '', type: 'address' }] },
   // Shadow's Voter: the gauge of a pool, zero when it has none
   { name: 'gaugeForPool', type: 'function', stateMutability: 'view', inputs: [{ name: '', type: 'address' }], outputs: [{ name: '', type: 'address' }] },
@@ -462,12 +464,6 @@ const SHADOW_GAUGE_ABI = [
 
 const CL_FACTORY_ABI = [
   { name: 'getPool', type: 'function', stateMutability: 'view', inputs: [{ name: 'tokenA', type: 'address' }, { name: 'tokenB', type: 'address' }, { name: 'tickSpacing', type: 'int24' }], outputs: [{ name: '', type: 'address' }] },
-]
-
-// x33, the wrapper xSHADOW is claimed as while isUnlocked(): ratio() is the xSHADOW one x33 is worth (1e18 = 1).
-const X33_ABI = [
-  { name: 'isUnlocked', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'bool' }] },
-  { name: 'ratio', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'uint256' }] },
 ]
 
 const SICKLE_APPROVED_ABI = [{
@@ -663,6 +659,7 @@ export async function buildExitToToken({ tokenOut = NATIVE_TOKEN, slippageBps = 
 export async function buildCompound({ slippageBps = DEFAULT_SLIPPAGE_BPS, addSlippagePct = DEFAULT_ADD_SLIPPAGE_PCT, ...params }) {
   const { account } = params
   return buildWithMerkl(params, async ctx => {
+    assertGaugeOpen(ctx)
     const make = async (swapInputScaleBps, baseSwapAmount, avoidPool = false) => {
       const claims = await loadClaims(ctx)
       if (claims.length === 0) throw new Error(`NFT #${params.nftId} has no fees to compound.`)
@@ -715,6 +712,7 @@ export async function buildCompound({ slippageBps = DEFAULT_SLIPPAGE_BPS, addSli
 export async function buildRebalance({ minPricePercentage, maxPricePercentage, slippageBps = DEFAULT_SLIPPAGE_BPS, addSlippagePct = DEFAULT_ADD_SLIPPAGE_PCT, ...params }) {
   const { account } = params
   return buildWithMerkl(params, async ctx => {
+    assertGaugeOpen(ctx)
     if (ctx.liquidity === 0n) throw new Error(`NFT #${params.nftId} has no liquidity to rebalance.`)
 
     const state = await poolState(ctx)
@@ -1479,6 +1477,12 @@ async function loadMasterChef(ctx, poolData, account) {
   ctx.rewards = [{ token: rewardToken, amount: position.tokenRewards[0] ?? 0n }].filter(r => r.amount > 0n)
 }
 
+// The message for compound and rebalance on a closed gauge. `userFacing`: the wrappers show it instead of falling back to the SDK.
+export const CLOSED_GAUGE_MESSAGE = 'This gauge is closed: withdraw or exit the position instead'
+function assertGaugeOpen(ctx) {
+  if (ctx.gaugeClosed) throw Object.assign(new Error(CLOSED_GAUGE_MESSAGE), { userFacing: true })
+}
+
 const refuser = ctx => why => { throw new Error(`Cannot build for NFT #${ctx.tokenId}: ${why}`) }
 
 // A position staked in a Slipstream gauge (Aerodrome, Velodrome). Nothing the page says is taken at its word: its gauge must be one of the
@@ -1494,7 +1498,7 @@ async function loadSlipstreamGauge(ctx, poolData, account) {
   if (!account) refuse('the wallet address is needed to find its Sickle')
 
   const read = (address, abi, functionName, args = []) => client.readContract({ address, abi, functionName, args })
-  const [sickle, owner, isGauge, gaugePool, gaugeNft, gaugeReward, factory] = await Promise.all([
+  const [sickle, owner, isGauge, gaugePool, gaugeNft, gaugeReward, factory, alive] = await Promise.all([
     read(chain.factory, SICKLE_FACTORY_ABI, 'sickles', [account]),
     read(nftManager, NFT_MANAGER_ABI, 'ownerOf', [tokenId]),
     read(voter, VOTER_ABI, 'isGauge', [gauge]),
@@ -1502,6 +1506,7 @@ async function loadSlipstreamGauge(ctx, poolData, account) {
     read(gauge, SLIPSTREAM_GAUGE_ABI, 'nft'),
     read(gauge, SLIPSTREAM_GAUGE_ABI, 'rewardToken'),
     read(nftManager, POOL_ABI, 'factory'),
+    read(voter, VOTER_ABI, 'isAlive', [gauge]),
   ])
   if (sickle === zeroAddress) refuse('your wallet has no Sickle')
   if (!isGauge) refuse(`${gauge} is not a gauge of the protocol's Voter`)
@@ -1518,6 +1523,8 @@ async function loadSlipstreamGauge(ctx, poolData, account) {
   if (!contains) refuse('it was not staked by your wallet\'s Sickle')
 
   ctx.holder = sickle
+  // A closed (killed) gauge pays out and gives the NFT back, but takes no deposit: compound and rebalance revert (GK).
+  ctx.gaugeClosed = !alive
   // The gauge keeps the LP fees (lpFeesShare 0): nothing to collect.
   ctx.lpFees = false
   ctx.farm = { stakingContract: gauge, poolIndex: 0n }
@@ -1572,9 +1579,9 @@ async function loadShadow(ctx, poolData, account) {
   const others = candidates.filter(t => t !== rewardToken && (listed.includes(t) || earned.get(t) > 0n)).sort()
   const rewardTokens = [rewardToken, ...others]
 
-  // xSHADOW is claimed converted (x33, or SHADOW while x33 is locked), in first place; the other rewards follow in the list's order.
+  // xSHADOW is claimed converted (to SHADOW), in first place; the other rewards follow in the list's order.
   const rewards = []
-  if (earned.get(rewardToken) > 0n) rewards.push(await convertShadowRewards(client, ctx.profile.staked.shadow, earned.get(rewardToken)))
+  if (earned.get(rewardToken) > 0n) rewards.push(convertShadowRewards(ctx.profile.staked.shadow, earned.get(rewardToken)))
   for (const token of others) rewards.push({ token, amount: earned.get(token) })
 
   ctx.farm = { stakingContract: gauge, poolIndex: 0n }
@@ -1588,20 +1595,13 @@ async function loadShadow(ctx, poolData, account) {
 }
 
 /**
- * What Shadow's connector turns a pending xSHADOW reward into when it claims (FarmRewardClaimConversion): x33 while it is unlocked,
- * priced by its ratio(), else SHADOW at 1/2. The quote API's arithmetic: the ratio rounded down to 3 decimals, applied to the amount in thousandths.
- * @returns {Promise<{ token: string, amount: bigint }>}
+ * What Shadow's connector turns a pending xSHADOW reward into when it claims: SHADOW at half (rounded up on chain, so this never
+ * overstates it). The quote API plans x33 while x33 is unlocked, but the connector pays SHADOW at 50% either way (seen in
+ * eth_simulateV1, 2026-12), and a swap of x33 the Sickle never receives reverts.
+ * @returns {{ token: string, amount: bigint }}
  */
-export async function convertShadowRewards(client, { x33, shadow, xshadowAs }, amount) {
-  const unlocked = xshadowAs !== 'shadow' && await client.readContract({ address: x33, abi: X33_ABI, functionName: 'isUnlocked' })
-  let token = shadow
-  let ratio = 0.5
-  if (unlocked) {
-    token = x33
-    ratio = 1 / Number(formatEther(await client.readContract({ address: x33, abi: X33_ABI, functionName: 'ratio' })))
-  }
-  const thousandths = BigInt(Math.floor(Math.floor(ratio * 1000) / 1000 * 1000))
-  return { token, amount: amount * thousandths / 1000n }
+export function convertShadowRewards({ shadow }, amount) {
+  return { token: shadow, amount: amount / 2n }
 }
 
 // The NFT's holder: the Sickle, which collects the fees and runs the swaps.

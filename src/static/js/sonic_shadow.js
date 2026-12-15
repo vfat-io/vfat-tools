@@ -372,6 +372,25 @@ async function main() {
             _print_link(`Compound (${rewardLabel})`, async () => window.Sickle.compound.compound(poolData, info.nftId))
           }
         }
+        // Without ?api=true (no Sickle SDK): the actions built locally, without the quote API
+        if(window.SickleLocal){
+          const isInRange = info.currentTick >= info.tickLower && info.currentTick < info.tickUpper;
+          const hasRewards = info.pendingRewards.length > 0;
+          for (const link of window.SickleLocal.localLinks(146, poolData, info.nftId, {
+            hasLiquidity: info.amount0 > 0 || info.amount1 > 0,
+            hasRewards,
+            range: { tickLower: info.tickLower, tickUpper: info.tickUpper, currentTick: info.currentTick },
+            labels: {
+              exitUnderlying: `Exit to Underlying (${fmt(info.amount0)} ${info.token0Symbol} + ${fmt(info.amount1)} ${info.token1Symbol} + rewards, xSHADOW exits at a 50% penalty)`,
+              exitToken: `Exit to S`,
+              claimToken: `Claim Rewards to S (${rewardLabel})`,
+              rebalance: `Rebalance ${isInRange ? '✅ In Range' : '⚠️ Out of Range'}`,
+              compound: `Compound (${rewardLabel})`,
+            },
+          })) {
+            _print_link(link.label, link.run)
+          }
+        }
       }else{
         _print_link(`Claim rewards, NFT ID: ${info.nftId} ${info.earned.toFixed(6)} (xSHADOW)`, claim)
       }

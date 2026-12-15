@@ -41,7 +41,7 @@ Proceed with compound?`
       try {
         callData = await buildCompound({ chainId, poolData, nftId, provider, account: walletAddress, onNotice: notifyUser })
       } catch (error) {
-        if (!window.Sickle?.NftPool) throw error
+        if (error?.userFacing || !window.Sickle?.NftPool) throw error
         console.warn('Local compound build failed, falling back to the Sickle SDK:', error)
       }
     }

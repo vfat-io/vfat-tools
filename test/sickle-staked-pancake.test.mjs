@@ -85,16 +85,25 @@ afterEach(() => B.setAllowUnverifiedProfiles(false))
 const harvestOf = data => data.functionName === 'rebalance' || data.functionName === 'move' ? data.args[0].harvest.harvest : data.functionName === 'compound' ? data.args[1].harvest : data.functionName === 'simpleHarvest' || data.functionName === 'simpleExit' ? data.args[1] : (data.args[1].harvest ?? data.args[1])
 const positionOf = data => data.args[0].position ?? data.args[0]
 
-test('held and staked positions are gated apart: staked is off until its profile is verified, whatever the pid', () => {
+test('held and staked positions are gated apart: staked is on where Pancake was compared (42161, 8453, 56), off elsewhere, whatever the pid', () => {
   const staked = { stakingAddress: MASTERCHEF, poolAddress: POOL, nftManagerAddress: PANCAKE_NPM, pid: PID }
   const held = { stakingAddress: POOL, poolAddress: POOL, nftManagerAddress: PANCAKE_NPM }
   assert.equal(B.canBuildLocally(42161, held), true, 'Pancake held on Arbitrum is verified')
-  assert.equal(B.canBuildLocally(42161, staked), false, 'staked is not')
-  assert.equal(B.canSwapLocallyFor(42161, staked), false)
-  // pid 0 is a pool index too: it must not pass for a held position
-  assert.equal(B.canBuildLocally(42161, { ...held, stakingAddress: MASTERCHEF, pid: 0 }), false)
+  assert.equal(B.canBuildLocally(42161, staked), true, 'staked Pancake on Arbitrum was compared')
+  assert.equal(B.canSwapLocallyFor(42161, staked), true)
+  // Base and BSC: staked on, held still off
+  const BASE_CHEF = '0xc6a2db661d5a5690172d8eb0a7dea2d3008665a3', BSC_CHEF = '0x556b9306565093c855aea9ae92a594704c2cd59e'
+  assert.equal(B.canBuildLocally(8453, { ...staked, stakingAddress: BASE_CHEF }), true)
+  assert.equal(B.canBuildLocally(56, { ...staked, stakingAddress: BSC_CHEF }), true)
+  assert.equal(B.canBuildLocally(8453, { ...held }), false, 'Pancake held on Base is not verified')
+  // Ethereum and Linea were not compared
+  assert.equal(B.canBuildLocally(1, { ...staked, stakingAddress: '0x556b9306565093c855aea9ae92a594704c2cd59e' }), false)
+  assert.equal(B.canBuildLocally(59144, { ...staked, stakingAddress: '0x22e2f236065b780fa33ec8c4e58b99ebc8b55c57' }), false)
   B.setAllowUnverifiedProfiles(true)
-  assert.equal(B.canBuildLocally(42161, staked), true)
+  assert.equal(B.canBuildLocally(1, { ...staked, stakingAddress: '0x556b9306565093c855aea9ae92a594704c2cd59e' }), true, 'the harness switch opens them')
+  B.setAllowUnverifiedProfiles(false)
+  // a MasterChef without a pid is neither held (it is not the pool) nor staked
+  assert.equal(B.canBuildLocally(42161, { ...held, stakingAddress: MASTERCHEF }), false)
   assert.equal(B.canBuildLocally(42161, { ...staked, pid: 0 }), true)
   assert.equal(B.canBuildLocally(42161, { ...staked, pid: undefined }), false, 'no pid: the MasterChef is not the pool')
   assert.equal(B.canBuildLocally(42161, { ...staked, stakingAddress: '0x0000000000000000000000000000000000000001' }), false, 'not the known MasterChef')
@@ -102,7 +111,8 @@ test('held and staked positions are gated apart: staked is off until its profile
   assert.equal(B.canBuildLocally(42161, { ...staked, pid: 'x' }), false)
   // a manager without a staked farm in the table, and a held row used as staked
   assert.equal(B.canBuildLocally(42161, { ...staked, nftManagerAddress: '0xc36442b4a4522e871399cd717abdd847ab11fe88' }), false)
-  // Shadow's gauges are not built: held is off too
+  // Shadow is off (held and gauge alike)
+  B.setAllowUnverifiedProfiles(true)
   assert.equal(B.canBuildLocally(146, { stakingAddress: POOL, poolAddress: POOL, nftManagerAddress: '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406' }), true, 'unverified rows open with the harness switch')
   B.setAllowUnverifiedProfiles(false)
   assert.equal(B.canBuildLocally(146, { stakingAddress: POOL, poolAddress: POOL, nftManagerAddress: '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406' }), false, 'Shadow held is off')

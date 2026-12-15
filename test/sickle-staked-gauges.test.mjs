@@ -28,7 +28,7 @@ const SHADOW_NPM = '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406'
 const SHADOW_VOTER = '0x9f59398d0a397b2eeb8a6123a6c7295cb0b0062d'
 const SHADOW_FACTORY = '0xcd2d0637c94fe77c2896bbcbb174ceffb08de6d7'
 const XSHADOW = '0x5050bc082ff4a74fb6b0b04385defddb114b2424'
-const X33 = '0x3333111a391cc08fa51353e9195526a70b333333'
+const X33 = '0x3333111a391cc08fa51353e9195526a70b333333' // never swapped: the Sickle never gets it
 const SHADOW = '0x3333b97138d4b086720b5ae8a7844b1345a33333'
 const WS = '0x039e2fb66102314ce7b64ce5ce3e5183bc94ad38'
 const GEMS = '0x5555b2733602ded58d47b8d3d989e631cbee5555'
@@ -41,6 +41,7 @@ const abi = [
   { name: 'sickles', type: 'function', stateMutability: 'view', inputs: [{ type: 'address' }], outputs: [{ type: 'address' }] },
   { name: 'factory', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ type: 'address' }] },
   { name: 'getPool', type: 'function', stateMutability: 'view', inputs: [{ type: 'address' }, { type: 'address' }, { type: 'int24' }], outputs: [{ type: 'address' }] },
+  { name: 'isAlive', type: 'function', stateMutability: 'view', inputs: [{ type: 'address' }], outputs: [{ type: 'bool' }] },
   { name: 'isGauge', type: 'function', stateMutability: 'view', inputs: [{ type: 'address' }], outputs: [{ type: 'bool' }] },
   { name: 'poolForGauge', type: 'function', stateMutability: 'view', inputs: [{ type: 'address' }], outputs: [{ type: 'address' }] },
   { name: 'gaugeForPool', type: 'function', stateMutability: 'view', inputs: [{ type: 'address' }], outputs: [{ type: 'address' }] },
@@ -87,6 +88,7 @@ function gaugeWorld(shadow, overrides = {}) {
     if (target === chain.factory) return name === 'admins' ? result(name, state.admin ?? WALLET) : result(name, state.walletSickle)
     if (target === AERO_VOTER || target === SHADOW_VOTER) {
       if (name === 'isGauge') return result(name, state.voterIsGauge)
+      if (name === 'isAlive') return result(name, state.alive ?? true)
       if (name === 'poolForGauge') return result(name, state.voterPoolOf)
       if (name === 'gaugeForPool') return result(name, state.voterGauge)
     }
@@ -123,23 +125,33 @@ const harvestOf = data => data.functionName === 'rebalance' || data.functionName
 const positionOf = data => data.args[0].position ?? data.args[0]
 const claimTokensOf = extraData => decodeAbiParameters([{ type: 'tuple', components: [{ type: 'address[]' }, { type: 'uint8' }] }], extraData)[0]
 
-test('gauge and Shadow builds are off until verified; gauge needs a staking address that is not the pool and no pid', () => {
+test('gauge builds are on where a position of that exact manager was compared; Shadow and the rest are off; a gauge needs a staking address that is not the pool and no pid', () => {
   const gauge = { stakingAddress: GAUGE, poolAddress: POOL, nftManagerAddress: AERO_NPM }
   const shadow = { stakingAddress: POOL, poolAddress: POOL, nftManagerAddress: SHADOW_NPM }
-  assert.equal(B.canBuildLocally(BASE, gauge), false)
-  assert.equal(B.canSwapLocallyFor(BASE, gauge), false)
-  assert.equal(B.canBuildLocally(SONIC, shadow), false, 'Shadow has no held build')
-  // held Aerodrome (the pool as staking address) stays as verified
-  assert.equal(B.canBuildLocally(BASE, { ...gauge, stakingAddress: POOL }), true)
-  B.setAllowUnverifiedProfiles(true)
+  const AERO_NEW = '0xe1f8cd9ac4e4a65f54f38a5cdafca44f6dd68b53'
+  const VELO_A = '0x416b433906b1b72fa758e166e239c43d68dc6f29'
+  const VELO_B = '0xf7f8ccce99ca2896ec75d3a399d152db96808399'
+  // staked: Aerodrome 0x8279 (6395384...), Velodrome 0x416b (16853920, 3183793) and 0xf7f8 (1833066)
   assert.equal(B.canBuildLocally(BASE, gauge), true)
+  assert.equal(B.canSwapLocallyFor(BASE, gauge), true)
+  assert.equal(B.canBuildLocally(10, { ...gauge, nftManagerAddress: VELO_A }), true)
+  assert.equal(B.canBuildLocally(10, { ...gauge, nftManagerAddress: VELO_B }), true)
+  // no position of the new Aerodrome manager was compared: its gauge builds are off
+  assert.equal(B.canBuildLocally(BASE, { ...gauge, nftManagerAddress: AERO_NEW }), false)
+  // held: Aerodrome 0x8279 and 0xe1f8 and Velodrome 0x416b are on, Velodrome 0xf7f8 is off
+  assert.equal(B.canBuildLocally(BASE, { ...gauge, stakingAddress: POOL }), true)
+  assert.equal(B.canBuildLocally(BASE, { ...gauge, stakingAddress: POOL, nftManagerAddress: AERO_NEW }), true)
+  assert.equal(B.canBuildLocally(10, { ...gauge, stakingAddress: POOL, nftManagerAddress: VELO_A }), true)
+  assert.equal(B.canBuildLocally(10, { ...gauge, stakingAddress: POOL, nftManagerAddress: VELO_B }), false)
   assert.equal(B.canBuildLocally(BASE, { ...gauge, pid: 0 }), false, 'a pid means a MasterChef')
-  // every NPM the gauge profiles name: Aerodrome (two), Velodrome (two)
-  for (const [chain, npm] of [[BASE, AERO_NPM], [BASE, '0xe1f8cd9ac4e4a65f54f38a5cdafca44f6dd68b53'], [10, '0x416b433906b1b72fa758e166e239c43d68dc6f29'], [10, '0xf7f8ccce99ca2896ec75d3a399d152db96808399']]) {
-    assert.equal(B.canBuildLocally(chain, { ...gauge, nftManagerAddress: npm }), true, npm)
-  }
   // an NPM without a gauge profile: a staking address that is not the pool is not a held position
   assert.equal(B.canBuildLocally(BASE, { ...gauge, nftManagerAddress: '0xc741beb2156827704a1466575cca1cbf726a1178' }), false)
+  // Shadow is off, held or gauge
+  assert.equal(B.canBuildLocally(SONIC, shadow), false)
+  assert.equal(B.canBuildLocally(SONIC, { ...shadow, stakingAddress: SHADOW_GAUGE }), false)
+  B.setAllowUnverifiedProfiles(true)
+  assert.equal(B.canBuildLocally(BASE, { ...gauge, nftManagerAddress: AERO_NEW }), true)
+  assert.equal(B.canBuildLocally(10, { ...gauge, stakingAddress: POOL, nftManagerAddress: VELO_B }), true)
   // Shadow: the pool or a gauge as the staking address both go through the gauge lookup
   assert.equal(B.canBuildLocally(SONIC, shadow), true)
   assert.equal(B.canBuildLocally(SONIC, { ...shadow, stakingAddress: SHADOW_GAUGE }), true)
@@ -212,8 +224,8 @@ test('Shadow: the gauge farm, xSHADOW first then the gauge\'s rewards by address
     assert.deepEqual(positionOf(data).farm, { stakingContract: SHADOW_GAUGE, poolIndex: 0n }, `${name} position.farm`)
     assert.equal(positionOf(data).nft, SHADOW_NPM)
     const harvest = harvestOf(data)
-    // [xSHADOW, others ascending], the pool tokens, then x33 (what the pending xSHADOW is claimed as) last
-    assert.deepEqual(harvest.rewardTokens, [XSHADOW, WS, SHADOW, GEMS, WETH, USDC, X33].filter(t => t !== undefined), `${name} rewardTokens`)
+    // [xSHADOW, others ascending], then the pool tokens (xSHADOW is paid as SHADOW, which is already listed)
+    assert.deepEqual(harvest.rewardTokens, [XSHADOW, WS, SHADOW, GEMS, WETH, USDC], `${name} rewardTokens`)
     assert.equal(harvest.amount0Max, 0n)
     assert.equal(harvest.amount1Max, 0n)
     const [list, behavior] = claimTokensOf(harvest.extraData)
@@ -221,42 +233,47 @@ test('Shadow: the gauge farm, xSHADOW first then the gauge\'s rewards by address
     assert.equal(behavior, 0)
     if (data.functionName === 'compound') assert.equal(data.args[2], false)
   }
-  // sweeps hold both xSHADOW and x33
+  // sweeps hold xSHADOW and SHADOW
   const exit = await build(gaugeWorld(true), 'exit-underlying')
-  assert.ok([XSHADOW, X33].every(t => exit.args[1].sweepTokens.includes(t) && exit.args[3].includes(t)))
+  assert.ok([XSHADOW, SHADOW].every(t => exit.args[1].sweepTokens.includes(t) && exit.args[3].includes(t)))
   // a pool token the gauge owes the NFT but no longer lists is claimed too, in the list's address order
   const owed = await build(gaugeWorld(true, { earned: { [XSHADOW]: 0n, [SHADOW]: 1n, [USDC]: 5n } }), 'claim-underlying')
   assert.deepEqual(claimTokensOf(owed.args[1].extraData)[0].map(t => t.toLowerCase()), [XSHADOW, WS, SHADOW, GEMS, USDC])
-  assert.equal(owed.args[1].rewardTokens.includes(X33), false, 'no xSHADOW pending: no x33')
 })
 
-test('Shadow converts pending xSHADOW to x33 at the quote API\'s ratio, to SHADOW at half while x33 is locked, merged with the SHADOW reward', async () => {
+test('Shadow plans pending xSHADOW as SHADOW at half (what the connector pays), merged with the SHADOW reward, whatever x33 says', async () => {
   mock.method(console, 'warn', () => {})
   B.setAllowUnverifiedProfiles(true)
-  // unlocked: 1 / 2.973013006635432634 = 0.33636, rounded down to 0.336
-  const unlocked = await build(gaugeWorld(true), 'claim-usdc')
-  const swaps = unlocked.args[1].swaps.map(s => [s.tokenIn, s.amountIn])
-  assert.deepEqual(swaps.find(([t]) => t === X33), [X33, 1000n * E18 * 336n / 1000n])
-  assert.ok(swaps.some(([t, a]) => t === SHADOW && a === 20n * E18), 'the SHADOW reward is its own claim')
-  assert.equal(swaps.length, 3, 'x33, SHADOW, GEMS (wS earned nothing)')
+  for (const unlocked of [true, false]) {
+    const token = await build(gaugeWorld(true, { unlocked }), 'claim-usdc')
+    const shadowSwaps = token.args[1].swaps.filter(s => s.tokenIn === SHADOW)
+    assert.equal(shadowSwaps.length, 1)
+    assert.equal(shadowSwaps[0].amountIn, 500n * E18 + 20n * E18, `x33 unlocked=${unlocked}: half of the xSHADOW plus the SHADOW reward`)
+    assert.deepEqual(token.args[1].swaps.map(s => s.tokenIn), [SHADOW, GEMS], 'SHADOW stays where xSHADOW was claimed')
+    assert.ok(token.args[1].swaps.every(s => s.tokenIn !== X33), 'x33 is never swapped: the Sickle never gets it')
+  }
+  // an odd amount rounds down: never more than the chain pays (which rounds up)
+  assert.deepEqual(B.convertShadowRewards({ shadow: SHADOW }, 22945681022825901n), { token: SHADOW, amount: 11472840511412950n })
+})
 
-  // locked: SHADOW at 1/2, one claim with the direct SHADOW reward (xSHADOW's place decides the order)
-  const locked = await build(gaugeWorld(true, { unlocked: false }), 'claim-underlying')
-  assert.equal(locked.functionName, 'simpleHarvest')
-  assert.equal(locked.args[1].rewardTokens.includes(X33), false)
-  const lockedToken = await build(gaugeWorld(true, { unlocked: false }), 'claim-usdc')
-  const lockedShadow = lockedToken.args[1].swaps.filter(s => s.tokenIn === SHADOW)
-  assert.equal(lockedShadow.length, 1)
-  assert.equal(lockedShadow[0].amountIn, 500n * E18 + 20n * E18, 'half of the xSHADOW plus the SHADOW reward')
-  assert.deepEqual(lockedToken.args[1].swaps.map(s => s.tokenIn), [SHADOW, GEMS], 'SHADOW stays where xSHADOW was claimed')
-
-  // the helper alone
-  const client = { readContract: async ({ functionName }) => functionName === 'isUnlocked' ? true : 4n * E18 }
-  const cfg = { x33: X33, shadow: SHADOW }
-  assert.deepEqual(await B.convertShadowRewards(client, cfg, 8n * E18), { token: X33, amount: 8n * E18 * 250n / 1000n })
-  assert.deepEqual(await B.convertShadowRewards({ readContract: async () => false }, cfg, 8n * E18), { token: SHADOW, amount: 4n * E18 })
-  // 'shadow': what the chain delivers, whatever x33 says (and no read)
-  assert.deepEqual(await B.convertShadowRewards({ readContract: async () => { throw new Error('read') } }, { ...cfg, xshadowAs: 'shadow' }, 8n * E18), { token: SHADOW, amount: 4n * E18 })
+test('a closed gauge refuses compound and rebalance at once, with no quotes; withdraw, exit and claim stay', async () => {
+  mock.method(console, 'warn', () => {})
+  B.setAllowUnverifiedProfiles(true)
+  for (const name of ['compound', 'rebalance', 'move']) {
+    const world = gaugeWorld(false, { alive: false })
+    await assert.rejects(build(world, name), error => {
+      assert.equal(error.message, B.CLOSED_GAUGE_MESSAGE)
+      assert.match(error.message, /withdraw or exit the position instead/)
+      assert.equal(error.userFacing, true, 'the wrappers show it instead of falling back to the SDK')
+      return true
+    })
+    assert.equal(world.state.requests.filter(r => r.includes('swap-quote')).length, 0, `${name} asked for quotes`)
+  }
+  for (const name of ['withdraw', 'exit-underlying', 'claim-underlying', 'claim-usdc', 'claim-native', 'exit-native', 'exit-usdc']) {
+    assert.ok((await build(gaugeWorld(false, { alive: false }), name)).functionName, name)
+  }
+  // an open gauge still compounds
+  assert.equal((await build(gaugeWorld(false, { alive: true }), 'compound')).functionName, 'compound')
 })
 
 test('Shadow looks the gauge up from the pool, so the generic page (pool as the staking address) still claims its rewards', async () => {

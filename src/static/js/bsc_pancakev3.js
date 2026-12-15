@@ -295,6 +295,32 @@ function printCakeV3ContractLinks(App, chefAbi, chefAddr, positionInfos, rewardT
           () => sickle_compound(info, userNftId)
         )
       }
+      // Without ?api=true (no Sickle SDK): the actions built locally, without the quote API
+      if (window.SickleLocal) {
+        const fmt = window.UniswapV3.formatTokenAmount
+        const feesText = `${fmt(pendingCakes)} CAKE + ${fmt(info.fees0)} ${token0Symbol} + ${fmt(info.fees1)} ${token1Symbol}`
+        const localPoolData = { stakingAddress: chefAddr, poolAddress: info.poolAddress, nftManagerAddress: NFT_TOKEN_ADDRESS, pid: info.pid, tickSpacing: Number(info.poolTickSpacing) || 1 }
+        const hasRange = info.positionData && info.poolSlot0
+        const inRange = hasRange && info.poolSlot0.tick >= info.positionData.tickLower && info.poolSlot0.tick < info.positionData.tickUpper
+        const localLinks = window.SickleLocal.localLinks(56, localPoolData, userNftId, {
+          hasLiquidity: amount0 > 0 || amount1 > 0,
+          hasRewards: pendingCakes > 0 || info.fees0Raw > 0n || info.fees1Raw > 0n,
+          range: hasRange ? { tickLower: info.positionData.tickLower, tickUpper: info.positionData.tickUpper, currentTick: info.poolSlot0.tick } : undefined,
+          compoundAmount: info.pendingCakesRaw,
+          labels: {
+            exitUnderlying: `Exit to Underlying (${amount0.toFixed(4)} ${token0Symbol} + ${amount1.toFixed(4)} ${token1Symbol})`,
+            exitToken: `Exit to 'BNB'`,
+            claimUnderlying: `Claim Rewards to Underlying (${feesText})`,
+            claimToken: `Claim Rewards to BNB (${feesText} ≈ $${formatMoney(earningsUsd + info.feesUsd)})`,
+            rebalance: `Rebalance (${inRange ? '✅ In Range' : '⚠️ Out of Range'})`,
+            compound: `Compound (${feesText} ≈ $${formatMoney(earningsUsd + info.feesUsd)})`,
+          },
+        })
+        for (const link of localLinks) {
+          index < positionInfos.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
+          _print_link(link.label, link.run)
+        }
+      }
     } else {
       index < positionInfos.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
       _print_link(`Withdraw NFT`, () => unstake(userNftId))
