@@ -10,6 +10,7 @@
 
 import { OperationType, describeError, getNativeTokenSymbol, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId } from './utils.js'
 import { canBuildLocally, canSwapLocallyFor, buildWithdrawNft, buildExitToUnderlying, buildExitToToken } from './builder.js'
+import { isNftStrategyWhitelisted } from './whitelist.js'
 
 /**
  * Native token address (ETH) - common across all EVM chains
@@ -69,7 +70,7 @@ export async function withdrawNft(poolData, nftId) {
     }
 
     let callData
-    if (canBuildLocally(chainId, poolData)) {
+    if (canBuildLocally(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
         callData = await buildWithdrawNft({ chainId, poolData, nftId, provider })
       } catch (error) {
@@ -125,7 +126,7 @@ Proceed with exit?`
 
     // Get transaction call data, built locally when supported, else from the SDK (quote API)
     let callData
-    if (canBuildLocally(chainId, poolData)) {
+    if (canBuildLocally(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
         callData = await buildExitToUnderlying({ chainId, poolData, nftId, provider })
       } catch (error) {
@@ -188,7 +189,7 @@ Proceed with Exit?`
 
     // Get transaction call data, built locally when supported, else from the SDK (quote API)
     let callData
-    if (canSwapLocallyFor(chainId, poolData)) {
+    if (canSwapLocallyFor(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
         callData = await buildExitToToken({ chainId, poolData, nftId, provider, tokenOut: tokenAddress, account: walletAddress })
       } catch (error) {

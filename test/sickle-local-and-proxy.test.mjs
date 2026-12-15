@@ -20,6 +20,8 @@ import {
   readNftSettings,
 } from '../src/js/sickle/builder.js'
 import { quoteSwap } from '../src/js/sickle/swap.js'
+import { isNftStrategyWhitelisted, clearWhitelistCache } from '../src/js/sickle/whitelist.js'
+import { SICKLE_CHAINS } from '../src/js/sickle/chains.js'
 import {
   computeUnclaimedFeesFromGrowth,
   parseTokenIdFromNftTxRow,
@@ -864,4 +866,39 @@ test('planHarvest keeps zero-output dust claims unswapped instead of failing har
     globalThis.fetch = prevFetch
     globalThis.window = prevWindow
   }
+})
+
+test('isNftStrategyWhitelisted reads the SickleRegistry once per chain and fails open', async () => {
+  const calls = []
+  const provider = result => ({
+    request: async ({ method, params }) => {
+      if (method !== 'eth_call') throw new Error(`unexpected ${method}`)
+      calls.push(params[0])
+      if (result instanceof Error) throw result
+      return result
+    },
+  })
+  const yes = '0x' + '0'.repeat(63) + '1'
+  const no = '0x' + '0'.repeat(64)
+  const arb = SICKLE_CHAINS[42161]
+
+  clearWhitelistCache()
+  assert.equal(await isNftStrategyWhitelisted(42161, provider(yes)), true)
+  assert.equal(calls[0].to, arb.sickleRegistry)
+  assert.ok(calls[0].data.endsWith(arb.nftStrategy.slice(2)))
+  // cached: a provider that now says "no" is not asked
+  assert.equal(await isNftStrategyWhitelisted('0xa4b1', provider(no)), true)
+  assert.equal(calls.length, 1)
+
+  clearWhitelistCache()
+  assert.equal(await isNftStrategyWhitelisted(42161, provider(no)), false)
+
+  // an RPC failure counts as whitelisted and is not cached
+  clearWhitelistCache()
+  assert.equal(await isNftStrategyWhitelisted(42161, provider(new Error('rpc down'))), true)
+  assert.equal(await isNftStrategyWhitelisted(42161, provider(no)), false)
+
+  // unknown chain: nothing to check
+  assert.equal(await isNftStrategyWhitelisted(999999, provider(no)), true)
+  clearWhitelistCache()
 })

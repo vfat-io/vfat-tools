@@ -6,6 +6,7 @@
 
 import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId } from './utils.js'
 import { canBuildLocally, canSwapLocallyFor, buildClaimToUnderlying, buildHarvestToToken } from './builder.js'
+import { isNftStrategyWhitelisted } from './whitelist.js'
 
 export const NATIVE_TOKEN = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE'
 
@@ -62,7 +63,9 @@ Proceed?`
     }
 
     let callData
-    const localBuild = toUnderlying && canBuildLocally(chainId, poolData)
+    const strategyCurrent = await isNftStrategyWhitelisted(chainId, provider)
+    const localBuild = !strategyCurrent ? null
+      : toUnderlying && canBuildLocally(chainId, poolData)
       ? () => buildClaimToUnderlying({ chainId, poolData, nftId, provider })
       : !toUnderlying && canSwapLocallyFor(chainId, poolData)
       ? () => buildHarvestToToken({ chainId, poolData, nftId, provider, tokenOut: tokenAddress || NATIVE_TOKEN })

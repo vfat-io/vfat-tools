@@ -6,6 +6,7 @@
 
 import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId } from './utils.js'
 import { canSwapLocallyFor, buildRebalance } from './builder.js'
+import { isNftStrategyWhitelisted } from './whitelist.js'
 
 /**
  * Rebalance an NFT position to center it around the current price
@@ -89,7 +90,7 @@ Proceed with rebalance?`
     console.log('Passing margins: min:', marginLowerPercent, 'max:', adjustedMaxMargin)
 
     let callData
-    if (canSwapLocallyFor(chainId, poolData)) {
+    if (canSwapLocallyFor(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
         callData = await buildRebalance({
           chainId, poolData, nftId, provider,

@@ -6,6 +6,7 @@
 
 import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId } from './utils.js'
 import { canSwapLocallyFor, buildCompound } from './builder.js'
+import { isNftStrategyWhitelisted } from './whitelist.js'
 
 /**
  * Compound NFT position rewards back into the position
@@ -36,7 +37,7 @@ Proceed with compound?`
     }
 
     let callData
-    if (canSwapLocallyFor(chainId, poolData)) {
+    if (canSwapLocallyFor(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
         callData = await buildCompound({ chainId, poolData, nftId, provider })
       } catch (error) {
