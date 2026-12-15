@@ -8,7 +8,7 @@
  * The actions are built locally (builder.js) where supported, without the quote API.
  */
 
-import { OperationType, describeError, getNativeTokenSymbol, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId } from './utils.js'
+import { OperationType, describeError, getNativeTokenSymbol, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId, notifyUser } from './utils.js'
 import { canBuildLocally, canSwapLocallyFor, buildWithdrawNft, buildExitToUnderlying, buildExitToToken } from './builder.js'
 import { isNftStrategyWhitelisted } from './whitelist.js'
 
@@ -72,7 +72,7 @@ export async function withdrawNft(poolData, nftId) {
     let callData
     if (canBuildLocally(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
-        callData = await buildWithdrawNft({ chainId, poolData, nftId, provider })
+        callData = await buildWithdrawNft({ chainId, poolData, nftId, provider, account: walletAddress, onNotice: notifyUser })
       } catch (error) {
         if (!window.Sickle?.NftPool) throw error
         console.warn('Local withdraw build failed, falling back to the Sickle SDK:', error)
@@ -128,7 +128,7 @@ Proceed with exit?`
     let callData
     if (canBuildLocally(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
-        callData = await buildExitToUnderlying({ chainId, poolData, nftId, provider })
+        callData = await buildExitToUnderlying({ chainId, poolData, nftId, provider, account: walletAddress, onNotice: notifyUser })
       } catch (error) {
         if (!window.Sickle?.NftPool) throw error
         console.warn('Local exit build failed, falling back to the Sickle SDK:', error)
@@ -191,7 +191,7 @@ Proceed with Exit?`
     let callData
     if (canSwapLocallyFor(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
-        callData = await buildExitToToken({ chainId, poolData, nftId, provider, tokenOut: tokenAddress, account: walletAddress })
+        callData = await buildExitToToken({ chainId, poolData, nftId, provider, tokenOut: tokenAddress, account: walletAddress, onNotice: notifyUser })
       } catch (error) {
         if (!window.Sickle?.NftPool) throw error
         console.warn('Local exit build failed, falling back to the Sickle SDK:', error)

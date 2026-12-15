@@ -856,8 +856,9 @@ test('planHarvest keeps zero-output dust claims unswapped instead of failing har
         tokenId: 1n,
         holder: Promise.resolve(ADDR_C),
         profile: {},
+        rewardTokens: [],
       },
-      [100000000n, 0n],
+      [{ token: ADDR_A, amount: 100000000n }],
       ADDR_B,
       50
     )

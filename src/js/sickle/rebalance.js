@@ -4,7 +4,7 @@
  * Automatically rebalances NFT positions to current price while preserving the original margin settings
  */
 
-import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId } from './utils.js'
+import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId, notifyUser } from './utils.js'
 import { canSwapLocallyFor, buildRebalance } from './builder.js'
 import { isNftStrategyWhitelisted } from './whitelist.js'
 
@@ -96,7 +96,8 @@ Proceed with rebalance?`
           chainId, poolData, nftId, provider,
           minPricePercentage: marginLowerPercent,
           maxPricePercentage: adjustedMaxMargin,
-          account: walletAddress
+          account: walletAddress,
+          onNotice: notifyUser
         })
       } catch (error) {
         if (!window.Sickle?.NftPool) throw error

@@ -129,14 +129,19 @@ export function swapParams(route) {
   }
 }
 
-// Same shape as the other proxy routes: in local dev prefer a locally running proxy, then vfat.tools.
-function proxyBases() {
+/**
+ * URLs of one of our proxy's routes, in the order to try them. Same shape as the other proxy routes: in local dev
+ * prefer a locally running proxy, then vfat.tools.
+ * @param {string} route - Route name under /api/ (e.g. 'swap-quote')
+ * @returns {string[]}
+ */
+export function proxyBases(route = 'swap-quote') {
   const hostname = (typeof window !== 'undefined' && window?.location?.hostname) || ''
   if (['localhost', '127.0.0.1', '0.0.0.0'].includes(hostname.toLowerCase())) {
     const protocol = window.location.protocol || 'http:'
-    return [`${protocol}//${hostname}:8787/api/swap-quote`, 'https://vfat.tools/api/swap-quote']
+    return [`${protocol}//${hostname}:8787/api/${route}`, `https://vfat.tools/api/${route}`]
   }
-  return ['/api/swap-quote']
+  return [`/api/${route}`]
 }
 
 async function fetchFromProxy(query, timeoutMs = SWAP_QUOTE_TIMEOUT_MS) {

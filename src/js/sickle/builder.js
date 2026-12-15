@@ -17,8 +17,22 @@ import { NFT_FARM_STRATEGY_ABI, NFT_SETTINGS_REGISTRY_ABI } from './nft-farm-str
 import { getSickleChain } from './chains.js'
 import { NATIVE_TOKEN, DEFAULT_SLIPPAGE_BPS, canSwapLocally, quoteSwap, dustValueUsd, swapParams } from './swap.js'
 import { getSqrtRatioAtTick } from '../uniswap/index.js'
+import { pendingMerklRewards } from './merkl.js'
 
 const MAX_UINT128 = (1n << 128n) - 1n
+
+// Sonic's xAQUA is left out of the claims altogether (buildRewardClaims), though it is a locked reward that is claimed in kind elsewhere.
+const SONIC_XAQUA = '0x4e0bd8bd175bd3ba4d20e068a56ea213289c4e84'
+
+const MERKL_CLAIM_EXTRA_DATA_ABI = [{
+  type: 'tuple',
+  components: [
+    { name: 'claimTokens', type: 'address[]' },
+    { name: 'amounts', type: 'uint256[]' },
+    { name: 'proofs', type: 'bytes32[][]' },
+    { name: 'feeClaimExtraData', type: 'bytes' },
+  ],
+}]
 
 // The quote API skips swapping harvest claims worth less than this (MIN_HARVEST_SWAP_VALUE_USD).
 const MIN_HARVEST_SWAP_VALUE_USD = 0.1
@@ -331,66 +345,74 @@ export function canBuildLocally(chainId, poolData) {
 
 /**
  * Withdraw the NFT to the wallet, collecting its fees: NftFarmStrategy.simpleExit
- * @param {Object} params - { chainId, poolData, nftId, provider } (provider: EIP-1193)
+ *
+ * Every builder below takes the same optional `account` (the wallet: the transaction is then simulated, and a pending Merkl
+ * claim whose proof went stale is left out) and `onNotice` (called with a message for the user when Merkl rewards had to be
+ * left out; they stay claimable later).
+ * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), account, onNotice }
  * @returns {Promise<Object>} ContractCallData
  */
-export async function buildWithdrawNft({ chainId, poolData, nftId, provider }) {
-  const ctx = await loadPosition(chainId, poolData, nftId, provider)
-  return callData(ctx, 'simpleExit', [nftPosition(ctx), simpleHarvest(ctx), '0x'])
+export async function buildWithdrawNft(params) {
+  return buildWithMerkl(params, async ctx => {
+    const claims = await loadClaims(ctx)
+    return callData(ctx, 'simpleExit', [nftPosition(ctx, claims), simpleHarvest(ctx, claims), '0x'])
+  })
 }
 
 /**
  * Remove all liquidity and send both tokens plus fees to the wallet: NftFarmStrategy.exit
- * @param {Object} params - { chainId, poolData, nftId, provider } (provider: EIP-1193)
+ * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), account, onNotice }
  * @returns {Promise<Object>} ContractCallData
  */
-export async function buildExitToUnderlying({ chainId, poolData, nftId, provider }) {
-  const ctx = await loadPosition(chainId, poolData, nftId, provider)
-  if (ctx.liquidity === 0n) throw new Error(`NFT #${nftId} has no liquidity to exit. Use Withdraw NFT instead.`)
+export async function buildExitToUnderlying(params) {
+  return buildWithMerkl(params, async ctx => {
+    if (ctx.liquidity === 0n) throw new Error(`NFT #${params.nftId} has no liquidity to exit. Use Withdraw NFT instead.`)
 
-  // As in the quote API, the harvest outputs are the tokens with uncollected fees. The strategy
-  // charges its harvest fee on outputTokens, then sweeps them.
-  const fees = await uncollectedFees(ctx)
-  const feeTokens = transferable(ctx, ctx.tokens.filter((_, i) => fees[i] > 0n))
-  const harvestParams = {
-    harvest: simpleHarvest(ctx),
-    swaps: [],
-    outputTokens: feeTokens,
-    sweepTokens: feeTokens,
-  }
-  // The quote API's exit-nft-to-underlying passes no slippage: each token's minimum is the amount less the default 0.5%.
-  const { sqrtPriceX96 } = await poolPrice(ctx)
-  const { minimums } = planRemoval(positionAmounts(sqrtPriceX96, ctx.tickLower, ctx.tickUpper, ctx.liquidity))
-  const withdrawParams = {
-    zap: {
-      removeLiquidityParams: {
-        nft: ctx.nftManager,
-        tokenId: ctx.tokenId,
-        liquidity: ctx.liquidity,
-        amount0Min: minimums[0],
-        amount1Min: minimums[1],
-        amount0Max: MAX_UINT128,
-        amount1Max: MAX_UINT128,
-        extraData: '0x',
-      },
+    // As in the quote API, the harvest outputs are the tokens claimed (merged by token). The strategy
+    // charges its harvest fee on outputTokens, then sweeps them.
+    const claims = await loadClaims(ctx)
+    const claimTokens = transferable(ctx, mergeTokens(claims).map(c => c.token))
+    const harvestParams = {
+      harvest: simpleHarvest(ctx, claims),
       swaps: [],
-    },
-    tokensOut: [],
-    extraData: '0x',
-  }
-  return callData(ctx, 'exit', [nftPosition(ctx), harvestParams, withdrawParams, transferable(ctx, ctx.tokens)])
+      outputTokens: claimTokens,
+      sweepTokens: harvestSweepTokens(ctx, claimTokens, claims),
+    }
+    // The quote API's exit-nft-to-underlying passes no slippage: each token's minimum is the amount less the default 0.5%.
+    const { sqrtPriceX96 } = await poolPrice(ctx)
+    const { minimums } = planRemoval(positionAmounts(sqrtPriceX96, ctx.tickLower, ctx.tickUpper, ctx.liquidity))
+    const withdrawParams = {
+      zap: {
+        removeLiquidityParams: {
+          nft: ctx.nftManager,
+          tokenId: ctx.tokenId,
+          liquidity: ctx.liquidity,
+          amount0Min: minimums[0],
+          amount1Min: minimums[1],
+          amount0Max: MAX_UINT128,
+          amount1Max: MAX_UINT128,
+          extraData: '0x',
+        },
+        swaps: [],
+      },
+      tokensOut: [],
+      extraData: '0x',
+    }
+    return callData(ctx, 'exit', [nftPosition(ctx, claims), harvestParams, withdrawParams, finalSweep(ctx, [...ctx.tokens, ...claimableTokens(ctx), ...claims.map(c => c.token)])])
+  })
 }
 
 /**
  * Collect the fees as-is (no swap) to the wallet: NftFarmStrategy.simpleHarvest
- * @param {Object} params - { chainId, poolData, nftId, provider } (provider: EIP-1193)
+ * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), account, onNotice }
  * @returns {Promise<Object>} ContractCallData
  */
-export async function buildClaimToUnderlying({ chainId, poolData, nftId, provider }) {
-  const ctx = await loadPosition(chainId, poolData, nftId, provider)
-  const fees = await uncollectedFees(ctx)
-  if (fees.every(f => f === 0n)) throw new Error(`NFT #${nftId} has no fees to claim.`)
-  return callData(ctx, 'simpleHarvest', [nftPosition(ctx), simpleHarvest(ctx)])
+export async function buildClaimToUnderlying(params) {
+  return buildWithMerkl(params, async ctx => {
+    const claims = await loadClaims(ctx)
+    if (claims.length === 0) throw new Error(`NFT #${params.nftId} has no fees to claim.`)
+    return callData(ctx, 'simpleHarvest', [nftPosition(ctx, claims), simpleHarvest(ctx, claims)])
+  })
 }
 
 /**
@@ -405,16 +427,17 @@ export function canSwapLocallyFor(chainId, poolData) {
 
 /**
  * Collect the fees and swap them to one token (the native token by default): NftFarmStrategy.harvest
- * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), tokenOut, slippageBps }
+ * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), tokenOut, slippageBps, account, onNotice }
  * @returns {Promise<Object>} ContractCallData
  */
-export async function buildHarvestToToken({ chainId, poolData, nftId, provider, tokenOut = NATIVE_TOKEN, slippageBps = DEFAULT_SLIPPAGE_BPS }) {
-  const ctx = await loadPosition(chainId, poolData, nftId, provider)
-  const fees = await uncollectedFees(ctx)
-  if (fees.every(f => f === 0n)) throw new Error(`NFT #${nftId} has no fees to claim.`)
+export async function buildHarvestToToken({ tokenOut = NATIVE_TOKEN, slippageBps = DEFAULT_SLIPPAGE_BPS, ...params }) {
+  return buildWithMerkl(params, async ctx => {
+    const claims = await loadClaims(ctx)
+    if (claims.length === 0) throw new Error(`NFT #${params.nftId} has no fees to claim.`)
 
-  const harvestParams = await planHarvest(ctx, fees, tokenOut.toLowerCase(), slippageBps)
-  return callData(ctx, 'harvest', [nftPosition(ctx), harvestParams])
+    const harvestParams = await planHarvest(ctx, claims, tokenOut.toLowerCase(), slippageBps)
+    return callData(ctx, 'harvest', [nftPosition(ctx, claims), harvestParams])
+  })
 }
 
 /**
@@ -422,77 +445,99 @@ export async function buildHarvestToToken({ chainId, poolData, nftId, provider, 
  *
  * With `account` (the wallet), the call is simulated and, if it reverts, rebuilt with smaller swap
  * inputs, as the quote API does.
- * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), tokenOut, slippageBps, account }
+ * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), tokenOut, slippageBps, account, onNotice }
  * @returns {Promise<Object>} ContractCallData
  */
-export async function buildExitToToken({ chainId, poolData, nftId, provider, tokenOut = NATIVE_TOKEN, slippageBps = DEFAULT_SLIPPAGE_BPS, account }) {
-  const ctx = await loadPosition(chainId, poolData, nftId, provider)
-  if (ctx.liquidity === 0n) throw new Error(`NFT #${nftId} has no liquidity to exit. Use Withdraw NFT instead.`)
+export async function buildExitToToken({ tokenOut = NATIVE_TOKEN, slippageBps = DEFAULT_SLIPPAGE_BPS, ...params }) {
+  const { account } = params
+  return buildWithMerkl(params, async ctx => {
+    if (ctx.liquidity === 0n) throw new Error(`NFT #${params.nftId} has no liquidity to exit. Use Withdraw NFT instead.`)
 
-  const out = tokenOut.toLowerCase()
-  const fees = await uncollectedFees(ctx)
-  const [harvestParams, { sqrtPriceX96 }] = await Promise.all([
-    planHarvest(ctx, fees, out, slippageBps, { keepOnError: true }),
-    poolPrice(ctx),
-  ])
-
-  const build = async (swapInputScaleBps, avoidPool = false) => {
-    const withdraw = await planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleBps, avoidPool)
-    const sweepTokens = transferable(ctx, [...withdraw.outTokens, ...ctx.tokens, ...fees.flatMap((f, i) => f > 0n ? [ctx.tokens[i]] : [])])
-      .filter((t, _, all) => !(all.includes(NATIVE_TOKEN) && t === ctx.chain.wrappedNative))
-    return { withdraw, data: callData(ctx, 'exit', [nftPosition(ctx), harvestParams, withdraw.params, sweepTokens]) }
-  }
-
-  if (ctx.tickUpper - ctx.tickLower === 1) {
-    const oneTick = await build(ONE_TICK_SWAP_INPUT_SCALE_BPS)
-    if (!account || oneTick.withdraw.params.zap.swaps.length === 0 || await succeeds(ctx, account, oneTick.data)) {
-      return oneTick.data
+    const out = tokenOut.toLowerCase()
+    // The claims and the swaps that turn them into `out`; planned again when the Merkl claim has to be left out.
+    const plan = async () => {
+      const claims = await loadClaims(ctx)
+      const [harvestParams, { sqrtPriceX96 }] = await Promise.all([
+        planHarvest(ctx, claims, out, slippageBps, { keepOnError: true }),
+        poolPrice(ctx),
+      ])
+      return { claims, harvestParams, sqrtPriceX96 }
     }
-    throw new Error('Exit simulation failed for 1-tick position; not sending.')
-  }
 
-  const primary = await build()
-  if (!account || primary.withdraw.params.zap.swaps.length === 0 || await succeeds(ctx, account, primary.data)) return primary.data
-
-  for (const scale of SWAP_INPUT_RETRY_SCALES_BPS) {
-    console.log(`Exit simulation failed; retrying with swap inputs at ${scale / 100}%`)
-    const candidate = await build(scale)
-    if (await succeeds(ctx, account, candidate.data)) return candidate.data
-  }
-
-  // The swaps run after the withdrawal: a route through this position's own pool breaks when the NFT was most of its liquidity.
-  for (const scale of [undefined, ...SWAP_INPUT_RETRY_SCALES_BPS]) {
-    console.log(`Exit simulation failed; retrying without the position's pool${scale ? ` at ${scale / 100}%` : ''}`)
-    let candidate
-    try {
-      candidate = await build(scale, true)
-    } catch (e) {
-      console.warn('No route around the position\'s pool:', e.message)
-      break
+    const make = async ({ claims, harvestParams, sqrtPriceX96 }, swapInputScaleBps, avoidPool = false) => {
+      const withdraw = await planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleBps, avoidPool)
+      const sweep = finalSweep(ctx, [...withdraw.outTokens, ...claimableTokens(ctx), ...claims.map(c => c.token)])
+      return { withdraw, data: callData(ctx, 'exit', [nftPosition(ctx, claims), harvestParams, withdraw.params, sweep]) }
     }
-    if (await succeeds(ctx, account, candidate.data)) return candidate.data
-  }
-  throw new Error('Exit simulation failed at every swap size; not sending.')
+
+    let planned = await plan()
+    const build = (swapInputScaleBps, avoidPool) => make(planned, swapInputScaleBps, avoidPool)
+
+    // A stale Merkl proof reverts the whole exit whatever the swaps: settle that before the swap-shrinking retries.
+    const first = await build(ctx.tickUpper - ctx.tickLower === 1 ? ONE_TICK_SWAP_INPUT_SCALE_BPS : undefined)
+    const bare = await withoutStaleMerkl(ctx, account, first.data, async () => (await make(await plan(), ctx.tickUpper - ctx.tickLower === 1 ? ONE_TICK_SWAP_INPUT_SCALE_BPS : undefined)).data)
+    if (bare !== first.data) return bare
+
+    if (ctx.tickUpper - ctx.tickLower === 1) {
+      if (!account || first.withdraw.params.zap.swaps.length === 0 || await succeeds(ctx, account, first.data)) {
+        return first.data
+      }
+      throw new Error('Exit simulation failed for 1-tick position; not sending.')
+    }
+
+    if (!account || first.withdraw.params.zap.swaps.length === 0 || await succeeds(ctx, account, first.data)) return first.data
+
+    for (const scale of SWAP_INPUT_RETRY_SCALES_BPS) {
+      console.log(`Exit simulation failed; retrying with swap inputs at ${scale / 100}%`)
+      const candidate = await build(scale)
+      if (await succeeds(ctx, account, candidate.data)) return candidate.data
+    }
+
+    // The swaps run after the withdrawal: a route through this position's own pool breaks when the NFT was most of its liquidity.
+    for (const scale of [undefined, ...SWAP_INPUT_RETRY_SCALES_BPS]) {
+      console.log(`Exit simulation failed; retrying without the position's pool${scale ? ` at ${scale / 100}%` : ''}`)
+      let candidate
+      try {
+        candidate = await build(scale, true)
+      } catch (e) {
+        console.warn('No route around the position\'s pool:', e.message)
+        break
+      }
+      if (await succeeds(ctx, account, candidate.data)) return candidate.data
+    }
+    throw new Error('Exit simulation failed at every swap size; not sending.')
+  }, { simulates: true })
 }
 
 /**
  * Claim the fees and add them back to the position, swapping to its token ratio: NftFarmStrategy.compound
- * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), slippageBps, addSlippagePct }
+ * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), slippageBps, addSlippagePct, account, onNotice }
  * @returns {Promise<Object>} ContractCallData
  */
-export async function buildCompound({ chainId, poolData, nftId, provider, slippageBps = DEFAULT_SLIPPAGE_BPS, addSlippagePct = DEFAULT_ADD_SLIPPAGE_PCT }) {
-  const ctx = await loadPosition(chainId, poolData, nftId, provider)
-  const fees = await uncollectedFees(ctx)
-  if (fees.every(f => f === 0n)) throw new Error(`NFT #${nftId} has no fees to compound.`)
+export async function buildCompound({ slippageBps = DEFAULT_SLIPPAGE_BPS, addSlippagePct = DEFAULT_ADD_SLIPPAGE_PCT, ...params }) {
+  return buildWithMerkl(params, async ctx => {
+    // The zap-in only takes the two pool tokens: a Merkl reward in another token is not claimed here (it stays claimable).
+    const outside = ctx.merkl.filter(m => !ctx.tokens.includes(m.token))
+    if (outside.length > 0) {
+      console.warn('Compound leaves out Merkl rewards in tokens that are not in the pool:', outside.map(m => m.token))
+      ctx.merkl = ctx.merkl.filter(m => ctx.tokens.includes(m.token))
+    }
+    const claims = await loadClaims(ctx)
+    if (claims.length === 0) throw new Error(`NFT #${params.nftId} has no fees to compound.`)
 
-  // The harvest fee is charged on the claims; what is left is zapped back into the position's own range.
-  const inputs = fees.map(f => f - f * HARVEST_FEE_BP / 10000n)
-  const state = await poolState(ctx)
-  const zap = await planZapIn(ctx, state, inputs, ctx.tickLower, ctx.tickUpper, slippageBps, addSlippagePct)
+    // The harvest fee is charged on the claims merged by token; what is left is zapped back into the position's own range.
+    const merged = mergeTokens(claims)
+    const inputs = ctx.tokens.map(token => {
+      const amount = merged.find(c => c.token === token)?.amount ?? 0n
+      return amount - amount * HARVEST_FEE_BP / 10000n
+    })
+    const state = await poolState(ctx)
+    const zap = await planZapIn(ctx, state, inputs, ctx.tickLower, ctx.tickUpper, slippageBps, addSlippagePct)
 
-  const params = { harvest: simpleHarvest(ctx), zap: zapInParams(ctx, state, zap, ctx.tokenId, ctx.tickLower, ctx.tickUpper) }
-  // Whether the position is compounded in place (it stays where it is) follows the farm config; every pool token is swept.
-  return callData(ctx, 'compound', [nftPosition(ctx), params, ctx.profile.inPlaceUpdate, transferable(ctx, ctx.tokens)])
+    const compoundParams = { harvest: simpleHarvest(ctx, claims), zap: zapInParams(ctx, state, zap, ctx.tokenId, ctx.tickLower, ctx.tickUpper) }
+    // Whether the position is compounded in place (it stays where it is) follows the farm config; every pool token is swept.
+    return callData(ctx, 'compound', [nftPosition(ctx, claims), compoundParams, ctx.profile.inPlaceUpdate, finalSweep(ctx, [...claimableTokens(ctx), ...claims.map(c => c.token)])])
+  })
 }
 
 /**
@@ -501,85 +546,99 @@ export async function buildCompound({ chainId, poolData, nftId, provider, slippa
  *
  * The range is the pool tick (rounded down to the tick spacing) minus/plus the min/max percent margins, as the
  * quote API computes it (newNftPositionInfo): the upper tick sits one spacing above the current one.
- * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), minPricePercentage, maxPricePercentage, slippageBps, addSlippagePct, account (wallet address, to simulate and shrink the swaps) }
+ * @param {Object} params - { chainId, poolData, nftId, provider (EIP-1193), minPricePercentage, maxPricePercentage, slippageBps, addSlippagePct, account (wallet address, to simulate and shrink the swaps), onNotice }
  * @returns {Promise<Object>} ContractCallData
  */
-export async function buildRebalance({ chainId, poolData, nftId, provider, minPricePercentage, maxPricePercentage, slippageBps = DEFAULT_SLIPPAGE_BPS, addSlippagePct = DEFAULT_ADD_SLIPPAGE_PCT, account }) {
-  const ctx = await loadPosition(chainId, poolData, nftId, provider)
-  if (ctx.liquidity === 0n) throw new Error(`NFT #${nftId} has no liquidity to rebalance.`)
+export async function buildRebalance({ minPricePercentage, maxPricePercentage, slippageBps = DEFAULT_SLIPPAGE_BPS, addSlippagePct = DEFAULT_ADD_SLIPPAGE_PCT, ...params }) {
+  const { account } = params
+  return buildWithMerkl(params, async ctx => {
+    if (ctx.liquidity === 0n) throw new Error(`NFT #${params.nftId} has no liquidity to rebalance.`)
 
-  const [fees, state] = await Promise.all([uncollectedFees(ctx), poolState(ctx)])
-  const target = targetRange(state, minPricePercentage, maxPricePercentage)
+    const state = await poolState(ctx)
+    const target = targetRange(state, minPricePercentage, maxPricePercentage)
 
-  // Fees are claimed and sent to the wallet as-is (outstandingRewards 'harvest'); the liquidity is zapped in.
-  const feeTokens = transferable(ctx, ctx.tokens.filter((_, i) => fees[i] > 0n))
-  const harvestParams = { harvest: simpleHarvest(ctx), swaps: [], outputTokens: feeTokens, sweepTokens: feeTokens }
-
-  // The quote API's rebalance passes no slippage to the removal: each token's minimum is the amount less the default 0.5%.
-  // Only that minimum enters the zap (less the rebalance fee, charged on it); the rest stays with the Sickle.
-  const base = positionAmounts(state.sqrtPriceX96, ctx.tickLower, ctx.tickUpper, ctx.liquidity)
-  const { minimums } = planRemoval(base)
-  const rebalanceFee = rebalanceFeeBp(state.fee)
-  const withdrawOut = minimums.map(amount => amount - amount * rebalanceFee / 10000n)
-  const withdraw = {
-    zap: {
-      removeLiquidityParams: {
-        nft: ctx.nftManager,
-        tokenId: ctx.tokenId,
-        liquidity: ctx.liquidity,
-        amount0Min: minimums[0],
-        amount1Min: minimums[1],
-        amount0Max: MAX_UINT128,
-        amount1Max: MAX_UINT128,
-        extraData: '0x',
+    // The quote API's rebalance passes no slippage to the removal: each token's minimum is the amount less the default 0.5%.
+    // Only that minimum enters the zap (less the rebalance fee, charged on it); the rest stays with the Sickle.
+    const base = positionAmounts(state.sqrtPriceX96, ctx.tickLower, ctx.tickUpper, ctx.liquidity)
+    const { minimums } = planRemoval(base)
+    const rebalanceFee = rebalanceFeeBp(state.fee)
+    const withdrawOut = minimums.map(amount => amount - amount * rebalanceFee / 10000n)
+    const withdraw = {
+      zap: {
+        removeLiquidityParams: {
+          nft: ctx.nftManager,
+          tokenId: ctx.tokenId,
+          liquidity: ctx.liquidity,
+          amount0Min: minimums[0],
+          amount1Min: minimums[1],
+          amount0Max: MAX_UINT128,
+          amount1Max: MAX_UINT128,
+          extraData: '0x',
+        },
+        swaps: [],
       },
-      swaps: [],
-    },
-    tokensOut: transferable(ctx, ctx.tokens),
-    extraData: '0x',
-  }
+      tokensOut: transferable(ctx, ctx.tokens),
+      extraData: '0x',
+    }
 
-  const settings = await resolveRebalanceSettings(ctx, state, target)
-  const sweepTokens = transferable(ctx, ctx.tokens)
-  const common = { pool: ctx.pool, position: nftPosition(ctx), harvest: harvestParams, withdraw }
+    const settings = await resolveRebalanceSettings(ctx, state, target)
 
-  const build = async (swapInputScaleBps, baseSwapAmount, avoidPool = false) => {
-    const zap = await planZapIn(ctx, state, withdrawOut, target.tickLower, target.tickUpper, slippageBps, addSlippagePct, swapInputScaleBps, baseSwapAmount, avoidPool)
-    const increase = { tokensIn: [], amountsIn: [], zap: zapInParams(ctx, state, zap, 0n, target.tickLower, target.tickUpper), extraData: '0x' }
-    const data = !settings.useMove
-      ? callData(ctx, 'rebalance', [{ ...common, increase }, sweepTokens])
-      : callData(ctx, 'move', [{ ...common, deposit: { farm: nftPosition(ctx).farm, nft: ctx.nftManager, increase } }, settings.nftSettings, sweepTokens])
-    return { zap, data }
-  }
+    // Claims are sent to the wallet as-is (outstandingRewards 'harvest'); the liquidity is zapped in.
+    const plan = async () => {
+      const claims = await loadClaims(ctx)
+      const claimTokens = transferable(ctx, mergeTokens(claims).map(c => c.token))
+      return {
+        claims,
+        harvestParams: { harvest: simpleHarvest(ctx, claims), swaps: [], outputTokens: claimTokens, sweepTokens: harvestSweepTokens(ctx, claimTokens, claims) },
+        sweep: finalSweep(ctx, [...claimableTokens(ctx), ...claims.map(c => c.token)]),
+      }
+    }
 
-  // The zap-in swaps are quoted against the pool before this NFT's liquidity is removed: simulate, and shrink them if it reverts.
-  const primary = await build()
-  if (!account || primary.zap.routes.length === 0 || await succeeds(ctx, account, primary.data)) return primary.data
+    const make = async ({ claims, harvestParams, sweep }, swapInputScaleBps, baseSwapAmount, avoidPool = false) => {
+      const common = { pool: ctx.pool, position: nftPosition(ctx, claims), harvest: harvestParams, withdraw }
+      const zap = await planZapIn(ctx, state, withdrawOut, target.tickLower, target.tickUpper, slippageBps, addSlippagePct, swapInputScaleBps, baseSwapAmount, avoidPool)
+      const increase = { tokensIn: [], amountsIn: [], zap: zapInParams(ctx, state, zap, 0n, target.tickLower, target.tickUpper), extraData: '0x' }
+      const data = !settings.useMove
+        ? callData(ctx, 'rebalance', [{ ...common, increase }, sweep])
+        : callData(ctx, 'move', [{ ...common, deposit: { farm: common.position.farm, nft: ctx.nftManager, increase } }, settings.nftSettings, sweep])
+      return { zap, data }
+    }
 
-  const baseSwapAmount = primary.zap.routes[0]?.amountIn
-  for (const scale of SWAP_INPUT_RETRY_SCALES_BPS) {
-    console.log(`Rebalance simulation failed; retrying with swap inputs at ${scale / 100}%`)
-    const candidate = await build(scale, baseSwapAmount)
-    if (await succeeds(ctx, account, candidate.data)) return candidate.data
-  }
+    const planned = await plan()
+    const build = (swapInputScaleBps, baseSwapAmount, avoidPool) => make(planned, swapInputScaleBps, baseSwapAmount, avoidPool)
 
-  // The swaps run after the withdrawal, so a route through this position's own pool breaks when the NFT was most of
-  // that pool's liquidity (the quote API prices the zap-in without the liquidity being removed): route around the pool.
-  for (const scale of [undefined, ...SWAP_INPUT_RETRY_SCALES_BPS]) {
-    console.log(`Rebalance simulation failed; retrying without the position's pool${scale ? ` at ${scale / 100}%` : ''}`)
-    const candidate = await build(scale, undefined, true)
-    if (await succeeds(ctx, account, candidate.data)) return candidate.data
-  }
-  throw new Error('Rebalance simulation failed at every swap size; not sending.')
+    // The zap-in swaps are quoted against the pool before this NFT's liquidity is removed: simulate, and shrink them if it reverts.
+    const primary = await build()
+    // A stale Merkl proof reverts the whole rebalance whatever the swaps: settle that before the swap-shrinking retries.
+    const bare = await withoutStaleMerkl(ctx, account, primary.data, async () => (await make(await plan())).data)
+    if (bare !== primary.data) return bare
+    if (!account || primary.zap.routes.length === 0 || await succeeds(ctx, account, primary.data)) return primary.data
+
+    const baseSwapAmount = primary.zap.routes[0]?.amountIn
+    for (const scale of SWAP_INPUT_RETRY_SCALES_BPS) {
+      console.log(`Rebalance simulation failed; retrying with swap inputs at ${scale / 100}%`)
+      const candidate = await build(scale, baseSwapAmount)
+      if (await succeeds(ctx, account, candidate.data)) return candidate.data
+    }
+
+    // The swaps run after the withdrawal, so a route through this position's own pool breaks when the NFT was most of
+    // that pool's liquidity (the quote API prices the zap-in without the liquidity being removed): route around the pool.
+    for (const scale of [undefined, ...SWAP_INPUT_RETRY_SCALES_BPS]) {
+      console.log(`Rebalance simulation failed; retrying without the position's pool${scale ? ` at ${scale / 100}%` : ''}`)
+      const candidate = await build(scale, undefined, true)
+      if (await succeeds(ctx, account, candidate.data)) return candidate.data
+    }
+    throw new Error('Rebalance simulation failed at every swap size; not sending.')
+  }, { simulates: true })
 }
 
 // NftHarvest for a claim to `out`: claims in `out`, non-transferrable or worth < $0.10 are kept
-// as-is, the rest are swapped. Ported from the quote API's planHarvest / buildHarvestRoute.
-export async function planHarvest(ctx, fees, out, slippageBps, { keepOnError = false } = {}) {
+// as-is, the rest are swapped, one swap per claim entry (a Merkl reward in the token of a fee is swapped on its own).
+// Ported from the quote API's planHarvest / buildHarvestRoute.
+export async function planHarvest(ctx, claims, out, slippageBps, { keepOnError = false } = {}) {
   const wrappedOut = wrapped(ctx, out)
   const sickle = await holder(ctx)
   const blocked = (ctx.chain.nonTransferrableTokens || []).map(t => t.toLowerCase())
-  const claims = ctx.tokens.map((token, i) => ({ token, amount: fees[i] })).filter(c => c.amount > 0n)
 
   const planned = await Promise.all(claims.map(async claim => {
     if (sameToken(ctx, claim.token, wrappedOut) || blocked.includes(claim.token)) return { keep: claim }
@@ -613,11 +672,11 @@ export async function planHarvest(ctx, fees, out, slippageBps, { keepOnError = f
   const outputTokens = outTokens.map(t => unwrap && t === wrappedOut ? NATIVE_TOKEN : t)
 
   return {
-    harvest: simpleHarvest(ctx),
+    harvest: simpleHarvest(ctx, claims),
     swaps: routes.map(swapParams),
     // The quote API lists the native token first here (but not in sweepTokens).
     outputTokens: transferable(ctx, unwrap ? [NATIVE_TOKEN, ...outputTokens] : outputTokens),
-    sweepTokens: transferable(ctx, [...outputTokens, ...claims.map(c => c.token)]),
+    sweepTokens: harvestSweepTokens(ctx, outputTokens, claims),
   }
 }
 
@@ -1094,6 +1153,16 @@ async function loadPosition(chainId, poolData, nftId, provider) {
     pool: poolData.poolAddress.toLowerCase(),
     tokensOwed: [words[layout.owed0], words[layout.owed1]],
     tokens: [address(words[layout.token0]), address(words[layout.token1])],
+    // The farm a claim is made on (NftPosition.farm), before any off-chain claim moves it: a held NFT's farm is its manager.
+    farm: { stakingContract: nftManager, poolIndex: 0n },
+    // Staked in a gauge / MasterChef: the farm stays there and no Merkl claim is added (only held NFTs take one).
+    staked: false,
+    // The strategy's own reward tokens, in the order the farm lists them, and what is pending of them ([{ token, amount }]).
+    // None for a held NFT; a gauge or MasterChef fills them in.
+    rewardTokens: [],
+    rewards: [],
+    // The Merkl claims this action makes ([{ token, amount (pending), total (cumulative), proofs }]), see loadMerkl.
+    merkl: [],
   }
 }
 
@@ -1105,7 +1174,12 @@ async function holder(ctx) {
 
 // Fees a collect() from the NFT's holder (the Sickle) would return, including fees not yet
 // credited to tokensOwed.
-async function uncollectedFees(ctx) {
+function uncollectedFees(ctx) {
+  ctx.fees ??= collectedFees(ctx)
+  return ctx.fees
+}
+
+async function collectedFees(ctx) {
   // A farm that takes no LP fees claims none (the quote API reports 0 and doesn't simulate the collect).
   if (!lpFees(ctx)) return [0n, 0n]
   try {
@@ -1129,13 +1203,140 @@ function lpFees(ctx) {
   return ctx.profile.lpFees !== false
 }
 
-function nftPosition(ctx) {
-  return { farm: { stakingContract: ctx.nftManager, poolIndex: 0n }, nft: ctx.nftManager, tokenId: ctx.tokenId }
+// The claims of an action in the quote API's order (buildRewardClaims): the strategy's rewards and the LP fees, merged by
+// token, then each off-chain (Merkl) claim as an entry of its own. Amounts above zero only.
+async function loadClaims(ctx) {
+  const fees = await uncollectedFees(ctx)
+  const onchain = mergeTokens([...ctx.rewards, ...ctx.tokens.map((token, i) => ({ token, amount: fees[i] }))]).filter(c => c.amount > 0n)
+  const offchain = ctx.merkl.map(m => ({ token: m.token, amount: m.amount, merkl: { total: m.total, proofs: m.proofs } }))
+  return [...onchain, ...offchain].filter(c => !(ctx.chainId === 146 && c.token === SONIC_XAQUA))
 }
 
-// Fees are claimed for both pool tokens; non-transferrable ones are dropped, as the quote API does.
-function simpleHarvest(ctx) {
-  return { rewardTokens: transferable(ctx, ctx.tokens), amount0Max: lpFees(ctx) ? MAX_UINT128 : 0n, amount1Max: lpFees(ctx) ? MAX_UINT128 : 0n, extraData: ctx.profile.claimExtraData?.(ctx) ?? '0x' }
+// The pending Merkl rewards of the Sickle, as claims the action adds to its own (MerklRewards.merklRewards). A reward
+// needs proofs (our proxy) and the distributor's `claimed`; when either is unavailable the action goes ahead without
+// Merkl rather than fail: those rewards stay claimable by any later action.
+async function loadMerkl(ctx) {
+  ctx.merkl = []
+  const distributor = ctx.chain.merklDistributor
+  if (!distributor || ctx.staked) return
+  try {
+    ctx.merkl = await pendingMerklRewards({ client: ctx.client, chainId: ctx.chainId, distributor, sickle: await holder(ctx) })
+  } catch (e) {
+    console.warn('Could not read the Merkl rewards, continuing without them:', e)
+    notice(ctx, `Your pending Merkl rewards could not be checked (${e.shortMessage || e.message}). This action goes ahead without claiming them; they stay claimable later.`)
+  }
+}
+
+function notice(ctx, message) {
+  try {
+    ctx.onNotice?.(message)
+  } catch (e) {
+    console.warn('Notice handler failed:', e)
+  }
+}
+
+// Build an action on a loaded position, with the Merkl claim the Sickle can make in the same transaction. The action never
+// fails because of Merkl: if building with the claim throws, or (with `account`) its simulation reverts while the same
+// action without it does not (an outdated proof), it is built without. `simulates`: the build already runs that check.
+async function buildWithMerkl({ chainId, poolData, nftId, provider, account, onNotice }, build, { simulates = false } = {}) {
+  const ctx = await loadPosition(chainId, poolData, nftId, provider)
+  ctx.onNotice = onNotice
+  await loadMerkl(ctx)
+  if (ctx.merkl.length === 0) return build(ctx)
+
+  let data
+  try {
+    data = await build(ctx)
+  } catch (e) {
+    console.warn('Building the action with the Merkl claim failed, building it without:', e)
+    ctx.merkl = []
+    const bare = await build(ctx)
+    notice(ctx, 'The pending Merkl rewards could not be included in this action, so it goes ahead without claiming them; they stay claimable later.')
+    return bare
+  }
+  return simulates ? data : withoutStaleMerkl(ctx, account, data, () => build(ctx))
+}
+
+// A Merkl claim whose proof went stale (Merkl published a newer root) reverts the whole transaction. When `data` reverts and the same
+// action without the Merkl claim (`rebuild`, run after the claim is dropped from ctx) does not, that one is returned. Otherwise
+// the revert is not Merkl's: ctx keeps its claim and `data` is returned (the caller's own checks handle it).
+async function withoutStaleMerkl(ctx, account, data, rebuild) {
+  if (!account || ctx.merkl.length === 0 || await succeeds(ctx, account, data)) return data
+  const merkl = ctx.merkl
+  ctx.merkl = []
+  try {
+    const bare = await rebuild()
+    if (await succeeds(ctx, account, bare)) {
+      console.warn('The Merkl claim made the simulation revert (outdated proof?); built the action without it.')
+      notice(ctx, 'Your pending Merkl claim would make this transaction fail (its proof is probably outdated), so it goes ahead without claiming them; they stay claimable later.')
+      return bare
+    }
+  } catch (e) {
+    console.warn('Rebuilding without the Merkl claim failed:', e)
+  }
+  ctx.merkl = merkl
+  return data
+}
+
+// NftPosition: a held NFT's farm is its manager, but a Merkl claim goes through the distributor (FarmStrategy._farm).
+function nftPosition(ctx, claims) {
+  const farm = !ctx.staked && claims.some(c => c.merkl) ? { stakingContract: ctx.chain.merklDistributor, poolIndex: ctx.farm.poolIndex } : ctx.farm
+  return { farm, nft: ctx.nftManager, tokenId: ctx.tokenId }
+}
+
+// SimpleNftHarvest: the tokens to claim (the farm's rewards and the pool tokens, then the other claims), the LP fees to collect and
+// the farm's claim data (a Merkl claim wraps it). Claim tokens that can't be swept are claimed as 0x0, except Merkl's, which
+// go through the extraData only.
+function simpleHarvest(ctx, claims) {
+  const feeClaims = claims.filter(c => !c.merkl || !isBlocked(ctx, c.token))
+  const collectFees = lpFees(ctx)
+  return {
+    rewardTokens: rewardClaimTokens(ctx, [...claimableTokens(ctx), ...feeClaims.map(c => c.token)]),
+    amount0Max: collectFees ? MAX_UINT128 : 0n,
+    amount1Max: collectFees ? MAX_UINT128 : 0n,
+    extraData: claimExtraData(ctx, claims),
+  }
+}
+
+// The farm's own claim extraData, wrapped by the Merkl claim (MerklFarmConnector.farmClaimExtraData): the cumulative amounts and proofs.
+function claimExtraData(ctx, claims) {
+  const base = ctx.profile.claimExtraData?.(ctx) ?? '0x'
+  const merkl = claims.filter(c => c.merkl)
+  if (merkl.length === 0) return base
+  return encodeAbiParameters(MERKL_CLAIM_EXTRA_DATA_ABI, [{
+    claimTokens: merkl.map(c => c.token),
+    amounts: merkl.map(c => c.merkl.total),
+    proofs: merkl.map(c => c.merkl.proofs),
+    feeClaimExtraData: base,
+  }])
+}
+
+// The farm's reward tokens and the pool tokens, minus those the strategy must not move (FarmStrategy.claimableTokenAddresses).
+function claimableTokens(ctx) {
+  return transferable(ctx, [...ctx.rewardTokens, ...ctx.tokens])
+}
+
+// rewardClaimTokenAddresses: no repeats, a token that can't be moved becomes 0x0, the native token first.
+function rewardClaimTokens(ctx, tokens) {
+  const mapped = [...new Set(tokens.map(t => isBlocked(ctx, t) ? zeroAddress : t))]
+  const native = mapped.indexOf(NATIVE_TOKEN)
+  return native > 0 ? [mapped[native], ...mapped.slice(0, native), ...mapped.slice(native + 1)] : mapped
+}
+
+// NftHarvest.sweepTokens: what the harvest produced, what was claimed and the farm's rewards.
+function harvestSweepTokens(ctx, outTokens, claims) {
+  return transferable(ctx, [...outTokens, ...claims.map(c => c.token), ...ctx.rewardTokens])
+}
+
+// The final sweepTokens argument (FarmStrategy._sweep_tokens): `extra` then the pool tokens, the wrapped native token dropped
+// when the native one is in the list.
+function finalSweep(ctx, extra) {
+  const all = [...new Set([...extra, ...ctx.tokens])]
+  return transferable(ctx, all.filter(t => !(all.includes(NATIVE_TOKEN) && t === ctx.chain.wrappedNative)))
+}
+
+function isBlocked(ctx, token) {
+  return (ctx.chain.nonTransferrableTokens || []).some(t => t.toLowerCase() === token)
 }
 
 function transferable(ctx, tokens) {

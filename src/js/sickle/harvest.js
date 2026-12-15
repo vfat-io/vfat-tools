@@ -4,7 +4,7 @@
  * Claims accrued fees from an NFT position, as-is or swapped to a target token
  */
 
-import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId } from './utils.js'
+import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId, notifyUser } from './utils.js'
 import { canBuildLocally, canSwapLocallyFor, buildClaimToUnderlying, buildHarvestToToken } from './builder.js'
 import { isNftStrategyWhitelisted } from './whitelist.js'
 
@@ -66,9 +66,9 @@ Proceed?`
     const strategyCurrent = await isNftStrategyWhitelisted(chainId, provider)
     const localBuild = !strategyCurrent ? null
       : toUnderlying && canBuildLocally(chainId, poolData)
-      ? () => buildClaimToUnderlying({ chainId, poolData, nftId, provider })
+      ? () => buildClaimToUnderlying({ chainId, poolData, nftId, provider, account: walletAddress, onNotice: notifyUser })
       : !toUnderlying && canSwapLocallyFor(chainId, poolData)
-      ? () => buildHarvestToToken({ chainId, poolData, nftId, provider, tokenOut: tokenAddress || NATIVE_TOKEN })
+      ? () => buildHarvestToToken({ chainId, poolData, nftId, provider, tokenOut: tokenAddress || NATIVE_TOKEN, account: walletAddress, onNotice: notifyUser })
       : null
     if (localBuild) {
       try {

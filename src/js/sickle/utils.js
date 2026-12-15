@@ -234,6 +234,15 @@ export function handleTransactionReceipt(receipt, txHash, operationType) {
 }
 
 /**
+ * Tell the user something about the transaction being built, before they sign it (the pages have no other place for it than alert).
+ * @param {string} message
+ */
+export function notifyUser(message) {
+  console.warn(message)
+  alert(message)
+}
+
+/**
  * Normalize poolId for Sickle SDK + quote API.
  *
  * - For most CL protocols (Aerodrome/Velodrome/Ramses-style), poolId is unused and should be "0".
@@ -255,6 +264,7 @@ export function normalizeSicklePoolId(poolId) {
 }
 
 export default {
+  notifyUser,
   OperationType,
   getNativeTokenSymbol,
   initializeWalletProvider,
