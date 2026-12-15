@@ -57,6 +57,13 @@ const UINT_RE = /^[1-9][0-9]{0,76}$/u
 const MAX_SLIPPAGE_BPS = 500
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 15000
 
+// Merkl rewards, for claiming a Sickle's pending Merkl rewards without vfat's backend.
+const MERKL_API_URL = 'https://api.merkl.xyz/v4/users'
+const MERKL_MAX_BYTES = 2 * 1024 * 1024
+const MERKL_CHAIN_ID_RE = /^[1-9][0-9]{0,18}$/u
+const MERKL_UINT_RE = /^(?:0|[1-9][0-9]{0,77})$/u
+const MERKL_PROOF_RE = /^0x[0-9a-fA-F]{64}$/u
+
 const ALLOWED = new Set([
   // What we currently need for base_uniswap_v4.js
   'account:tokennfttx',
@@ -134,6 +141,7 @@ export function createProxyHandler(options = {}) {
   const positionsApiKey = env.POSITIONS_API_KEY || ''
   const alchemyApiKey = env.ALCHEMY_API_KEY || ''
   const kyberClientId = env.KYBER_CLIENT_ID || 'vfat-tools'
+  const merklApiKey = env.MERKL_API_KEY || ''
 
   async function fetchUpstream(clientAbort, targetUrl, init = {}, readMode = 'json') {
     if (clientAbort.signal.aborted) {
@@ -432,6 +440,83 @@ export function createProxyHandler(options = {}) {
           data: built.data,
           hops: (routeSummary.route || []).flat().map(h => ({ pool: h.pool, tokenIn: h.tokenIn, tokenOut: h.tokenOut, swapAmount: h.swapAmount })),
         })
+        return
+      }
+
+      // Merkl rewards (merkle claim proofs) of one address on one chain. Read-only, never cached:
+      // proofs change whenever Merkl rotates its root.
+      // Example:
+      //   /api/merkl-rewards?chainid=10&address=0x<sickle>
+      // Response: { rewards: [{ token, amount, proofs }] }. `amount` is the CUMULATIVE amount of the
+      // merkle leaf (what Distributor.claim takes as `amount`), not the pending part: the contract pays
+      // out amount minus what it has already paid. Zero amounts are dropped; upstream order is kept.
+      // Any malformed upstream entry fails the whole request with 502.
+      if (url.pathname === '/api/merkl-rewards') {
+        const q = url.searchParams
+        const chainid = String(q.get('chainid') || '').trim()
+        // A positive decimal integer that is also one of the Sickle swap chains (KYBER_CHAINS).
+        if (!MERKL_CHAIN_ID_RE.test(chainid) || !KYBER_CHAINS.has(chainid)) {
+          sendJson(res, 400, { error: `Unsupported chainid: ${chainid}` })
+          return
+        }
+        const address = String(q.get('address') || '')
+        if (!ADDRESS_RE.test(address)) {
+          sendJson(res, 400, { error: 'address must be a 0x-prefixed 20-byte address' })
+          return
+        }
+
+        const headers = { accept: 'application/json' }
+        if (merklApiKey) headers['x-api-key'] = merklApiKey
+        const upstream = new URL(`${MERKL_API_URL}/${address}/rewards`)
+        upstream.searchParams.set('chainId', chainid)
+        const bad = message => sendJson(res, 502, { error: message })
+        let upstreamResp, text, json
+        try {
+          ;({ resp: upstreamResp, text, json } = await fetchUpstream(
+            clientAbort,
+            upstream.toString(),
+            { method: 'GET', headers },
+            'json'
+          ))
+        } catch (e) {
+          // Timeouts and client aborts keep the handler-wide 504 / silent handling.
+          if (isTimeoutOrAbortError(e)) throw e
+          bad('Merkl upstream unreachable')
+          return
+        }
+        if (!upstreamResp.ok) {
+          bad(`Merkl upstream error (${upstreamResp.status})`)
+          return
+        }
+        if ((text || '').length > MERKL_MAX_BYTES || !Array.isArray(json)) {
+          bad('Merkl upstream returned an unexpected response')
+          return
+        }
+
+        const rewards = []
+        for (const entry of json) {
+          const entryChainId = entry?.chain?.id
+          if (entryChainId === undefined || entryChainId === null || !Array.isArray(entry.rewards)) {
+            bad('Merkl upstream returned a malformed entry')
+            return
+          }
+          if (String(entryChainId) !== chainid) continue
+          for (const r of entry.rewards) {
+            const token = r?.token?.address
+            const proofs = r?.proofs
+            if (
+              !ADDRESS_RE.test(token) ||
+              typeof r.amount !== 'string' || !MERKL_UINT_RE.test(r.amount) ||
+              !Array.isArray(proofs) || !proofs.every(p => typeof p === 'string' && MERKL_PROOF_RE.test(p))
+            ) {
+              bad('Merkl upstream returned a malformed reward')
+              return
+            }
+            if (BigInt(r.amount) === 0n) continue
+            rewards.push({ token, amount: r.amount, proofs })
+          }
+        }
+        sendJson(res, 200, { rewards })
         return
       }
 
