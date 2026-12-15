@@ -29,9 +29,16 @@ const SQRT_PRICE = getSqrtRatioAtTick(CURRENT_TICK)
 const MARKET = {
   [WETH]: { usd: 3000, decimals: 18 },
   [NATIVE]: { usd: 3000, decimals: 18 },
+  '0x4200000000000000000000000000000000000006': { usd: 3000, decimals: 18 },
   [USDC]: { usd: 1, decimals: 6 },
   [ARB]: { usd: 0.5, decimals: 18 },
   [CAKE]: { usd: 1.3, decimals: 18 },
+  // gauge rewards: AERO (Base), SHADOW and x33 (Sonic)
+  '0x940181a94a35a4569e4529a3cdfb74e38fd98631': { usd: 0.3, decimals: 18 },
+  '0x3333b97138d4b086720b5ae8a7844b1345a33333': { usd: 1, decimals: 18 },
+  '0x3333111a391cc08fa51353e9195526a70b333333': { usd: 3, decimals: 18 },
+  '0x5555b2733602ded58d47b8d3d989e631cbee5555': { usd: 0.1, decimals: 18 },
+  '0x039e2fb66102314ce7b64ce5ce3e5183bc94ad38': { usd: 0.5, decimals: 18 },
 }
 
 const abi = [

@@ -457,12 +457,12 @@ export function createProxyHandler(options = {}) {
           if (clientAbort.signal.aborted || res.destroyed) return
           const { resp: routesResp, json: routesJson, transient: routesBusy } = await kyberCall(routes.toString(), { headers })
           if (routesBusy) {
-            sendJson(res, 503, { error: SWAP_BUSY_MESSAGE })
+            sendJson(res, 503, { error: SWAP_BUSY_MESSAGE, code: 'BUSY' })
             return
           }
           routeSummary = routesJson?.data?.routeSummary
           if (!routesResp.ok || !routeSummary) {
-            sendJson(res, 502, { error: `No swap route (${routesJson?.message || routesResp.status})` })
+            sendJson(res, 502, { error: `No swap route (${routesJson?.message || routesResp.status})`, code: 'NO_ROUTE' })
             return
           }
 
@@ -476,13 +476,13 @@ export function createProxyHandler(options = {}) {
             }
           )
           if (buildBusy) {
-            sendJson(res, 503, { error: SWAP_BUSY_MESSAGE })
+            sendJson(res, 503, { error: SWAP_BUSY_MESSAGE, code: 'BUSY' })
             return
           }
           built = buildJson?.data
           if (buildResp.ok && built?.data && built?.routerAddress) break
           if (attempt === 2) {
-            sendJson(res, 502, { error: `Swap build failed (${buildJson?.message || buildResp.status})` })
+            sendJson(res, 502, { error: `Swap build failed (${buildJson?.message || buildResp.status})`, code: 'BUILD_FAILED' })
             return
           }
         }

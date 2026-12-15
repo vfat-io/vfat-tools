@@ -168,9 +168,16 @@ test('compound swaps a Merkl reward that is not a pool token into the pool token
     assert.ok(kept.args[3].includes(ARB))
     assert.deepEqual(notices, [])
   }
+  // A swap service failure is not Merkl's: the build fails (try again) rather than silently dropping the claim.
   const notices = []
-  const bare = await build(failWith('Swap service is busy, please try again'), 'compound', { onNotice: m => notices.push(m) })
-  assert.equal(encodeFunctionData(bare), BASELINE.compound.hex)
+  await assert.rejects(build(failWith('Swap service is busy, please try again'), 'compound', { onNotice: m => notices.push(m) }), /busy/)
+  assert.deepEqual(notices, [])
+  // Any other failure of the reward's swap (here a rejected request) still drops the claim, with a notice.
+  const bad = failWith('x')
+  const prevFetch = bad.fetchStub
+  bad.fetchStub = async (url, init) => String(url).includes('tokenIn=' + ARB) ? new Response(JSON.stringify({ error: 'tokenIn, tokenOut and sender must be distinct' }), { status: 400 }) : prevFetch(url, init)
+  const dropped = await build(bad, 'compound', { onNotice: m => notices.push(m) })
+  assert.equal(encodeFunctionData(dropped), BASELINE.compound.hex)
   assert.equal(notices.length, 1)
 })
 

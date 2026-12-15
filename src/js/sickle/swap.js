@@ -80,8 +80,8 @@ export async function quoteSwap({ chainId, tokenIn, tokenOut, amountIn, sender, 
     hops,
   }
 
-  if (route.amountOut <= 0n) throw Object.assign(new Error('Swap route returned zero output amount'), { code: 'ZERO_OUTPUT' })
-  if (route.router !== KYBER_ROUTER) throw new Error(`Swap route uses a router Sickle does not whitelist: ${route.router}`)
+  if (route.amountOut <= 0n) throw Object.assign(new Error('Swap route returned zero output amount'), { code: 'ZERO_OUTPUT', unswappable: true })
+  if (route.router !== KYBER_ROUTER) throw Object.assign(new Error(`Swap route uses a router Sickle does not whitelist: ${route.router}`), { unswappable: true })
   if (route.tokenIn !== tokenIn.toLowerCase() || route.tokenOut !== tokenOut.toLowerCase() || route.amountIn !== BigInt(amountIn)) {
     throw new Error('Swap route does not match the requested swap')
   }
@@ -144,6 +144,30 @@ export function proxyBases(route = 'swap-quote') {
   return [`/api/${route}`]
 }
 
+/**
+ * What the proxy's error answer says about a swap: `code` (its own, or inferred from the message by an older proxy), `transient` (the
+ * service failed, the swap may exist: try again) and `unswappable` (the aggregator says it can't be swapped: no route, zero output).
+ * Anything else (a bad request) is neither and stays an error.
+ */
+function classifyProxyError(status, body) {
+  const message = String(body.error || '')
+  let code = body.code
+  if (!code && /^No swap route/.test(message)) code = 'NO_ROUTE'
+  if (!code && /zero output amount|output amount is too small/i.test(message)) code = 'ZERO_OUTPUT'
+  if (!code && /Swap service is busy/.test(message)) code = 'BUSY'
+  const transient = code === 'BUSY' || code === 'BUILD_FAILED' || (!code && (status === 429 || status >= 500))
+  // A build that fails on a too-small output is the aggregator's verdict on the swap, not a hiccup.
+  const tooSmall = code === 'BUILD_FAILED' && /output amount is too small|zero output/i.test(message)
+  if (tooSmall) return { code: 'ZERO_OUTPUT', unswappable: true }
+  return { code, transient, unswappable: code === 'NO_ROUTE' || code === 'ZERO_OUTPUT' }
+}
+
+/** Whether a failed quote is the aggregator's verdict that the swap can't be done (no route, zero output, price impact, router not whitelisted). */
+export const isUnswappable = e => !!e && (e.unswappable === true || e.priceImpactTooHigh === true || e.code === 'NO_ROUTE' || e.code === 'ZERO_OUTPUT')
+
+/** Whether a failed quote is a service failure (busy, timeout, network, unparsable answer): nothing is known about the swap, so the action must be retried. */
+export const isTransientSwapError = e => !!e && e.transient === true
+
 async function fetchFromProxy(query, timeoutMs = SWAP_QUOTE_TIMEOUT_MS) {
   let lastError
   for (const base of proxyBases()) {
@@ -157,11 +181,16 @@ async function fetchFromProxy(query, timeoutMs = SWAP_QUOTE_TIMEOUT_MS) {
       const body = await resp.json().catch(() => null)
       if (resp.ok && body?.data) return body
       // A 4xx/502 answer is the proxy's verdict on this swap; another base would give the same.
-      if (body?.error) throw Object.assign(new Error(`Swap quote failed: ${body.error}`), { final: true, code: body.code })
-      lastError = new Error(`Swap quote failed (${resp.status})`)
+      if (body?.error) {
+        const verdict = classifyProxyError(resp.status, body)
+        throw Object.assign(new Error(`Swap quote failed: ${body.error}${verdict.transient && !/try again/i.test(body.error) ? ', please try again' : ''}`), { final: true, ...verdict })
+      }
+      // No verdict at all (HTML from a gateway, an unparsable answer, an error status): the swap may well exist, so it is a transient failure.
+      lastError = Object.assign(new Error(`Swap quote failed (${resp.status}), please try again`), { transient: true })
     } catch (e) {
       if (e?.final) throw e
-      lastError = e?.name === 'AbortError' ? new Error('Swap quote request timed out') : e
+      // A timeout or a network error says nothing about the swap either.
+      lastError = Object.assign(e?.name === 'AbortError' ? new Error('Swap quote request timed out, please try again') : new Error(`Swap quote failed (${e?.message || e}), please try again`), { transient: true })
     } finally {
       if (timer) clearTimeout(timer)
     }

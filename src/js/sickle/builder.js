@@ -12,10 +12,10 @@
  * FarmRouteWorkflows plan them.
  */
 
-import { createPublicClient, custom, encodeAbiParameters, encodeFunctionData, zeroAddress } from 'viem'
+import { createPublicClient, custom, encodeAbiParameters, encodeFunctionData, formatEther, zeroAddress } from 'viem'
 import { NFT_FARM_STRATEGY_ABI, NFT_SETTINGS_REGISTRY_ABI } from './nft-farm-strategy-abi.js'
 import { getSickleChain } from './chains.js'
-import { NATIVE_TOKEN, DEFAULT_SLIPPAGE_BPS, canSwapLocally, quoteSwap, dustValueUsd, swapParams } from './swap.js'
+import { NATIVE_TOKEN, DEFAULT_SLIPPAGE_BPS, canSwapLocally, quoteSwap, dustValueUsd, swapParams, isUnswappable, isTransientSwapError } from './swap.js'
 import { getSqrtRatioAtTick } from '../uniswap/index.js'
 import { pendingMerklRewards } from './merkl.js'
 
@@ -120,8 +120,15 @@ const FAMILIES = {
  *  family   - key of FAMILIES
  *  verified - { held, staked }: whether the output matched quote.vfat.io for live NFTs held by the Sickle / staked in the manager's
  *             farm; only verified profiles are used, each mode on its own (see setAllowUnverifiedProfiles)
- *  staked   - the manager's staked farm, when the builders cover it (a MasterChefV3 with a pid):
- *             { masterChef, rewardToken, poolFactory } (vfat-api static/farms/pancakeSwap.ts); the farm's lens is the chain's connectorLens
+ *  staked   - the manager's staked farm, when the builders cover it, one of:
+ *             { masterChef, rewardToken, poolFactory }: a MasterChefV3 with a pid (vfat-api static/farms/pancakeSwap.ts); the farm's
+ *               lens is the chain's connectorLens
+ *             { gauge: { voter, rewardToken } }: Slipstream gauges, one per pool, that take the NFT in custody. The pages pass
+ *               the gauge as the staking address and no pid. `voter` is the Voter of the manager's pool factory (read from the CLFactory
+ *               that vfat-api's config names), the root of trust for a gauge: the page's own gauge is never taken at its word
+ *             { shadow: { voter, poolFactory, rewardToken, x33, shadow } }: Shadow (Ramses V3): the NFT stays with the Sickle while
+ *               the pool's gauge pays its holder, so the gauge is the farm whenever the pool has one (the page's staking address, the pool
+ *               or the gauge, is not trusted). Held and staked are not told apart: a held build would skip the gauge's rewards
  *  inPlaceUpdate - compound's third argument: the farm config's inPlaceUpdate for a held NFT (vfat-api
  *             static/farms; a manager that only has a staked config is read as held: UniswapV3PositionConfig.unstakedConfig,
  *             which sets it true). Camelot and QuickSwap's configs leave it unset, so the quote API sends false.
@@ -141,6 +148,24 @@ const algebraV1 = { family: 'algebraV1', verified: UNVERIFIED, inPlaceUpdate: fa
 const PANCAKE_FACTORY = '0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865'
 const pancake = (masterChef, rewardToken) => ({ ...univ3, staked: { masterChef, rewardToken, poolFactory: PANCAKE_FACTORY } })
 
+// Slipstream (Aerodrome, Velodrome): NFTs staked in a pool's gauge; the Voter and the reward come from the farm configs (vfat-api static/farms).
+const AERODROME_VOTER = '0x16613524e02ad97edfef371bc883f2f5d6c480a5'
+const AERO = '0x940181a94a35a4569e4529a3cdfb74e38fd98631'
+const VELODROME_VOTER = '0x41c914ee0c7e1a5edcd0295623e6dc557b5abf3c'
+const VELO = '0x9560e827af36c94d2ac33a39bce1fe78631088db'
+const slipstreamGauge = (voter, rewardToken, profile = slipstream) => ({ ...profile, staked: { gauge: { voter, rewardToken } } })
+
+// Shadow's gauge rewards: xSHADOW (the config's rewardToken) is claimed as x33 (or SHADOW while x33 is locked), see convertShadowRewards.
+const SHADOW_STAKED = {
+  shadow: {
+    voter: '0x9f59398d0a397b2eeb8a6123a6c7295cb0b0062d',
+    poolFactory: '0xcd2d0637c94fe77c2896bbcbb174ceffb08de6d7',
+    rewardToken: '0x5050bc082ff4a74fb6b0b04385defddb114b2424',
+    x33: '0x3333111a391cc08fa51353e9195526a70b333333',
+    shadow: '0x3333b97138d4b086720b5ae8a7844b1345a33333',
+  },
+}
+
 const PROFILES = {
   1: {
     '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': pancake('0x556b9306565093c855aea9ae92a594704c2cd59e', '0x152649ea73beab28c5b49b26eb48f7ead6d4c898'), // Pancake
@@ -151,8 +176,8 @@ const PROFILES = {
   10: {
     '0xc36442b4a4522e871399cd717abdd847ab11fe88': { ...univ3, verified: HELD }, // Uniswap
     '0xbb5dfe1380333cee4c2eebd7202c80de2256adf4': slipstream, // Velodrome
-    '0x416b433906b1b72fa758e166e239c43d68dc6f29': slipstream, // Velodrome
-    '0xf7f8ccce99ca2896ec75d3a399d152db96808399': slipstream, // Velodrome
+    '0x416b433906b1b72fa758e166e239c43d68dc6f29': slipstreamGauge(VELODROME_VOTER, VELO), // Velodrome
+    '0xf7f8ccce99ca2896ec75d3a399d152db96808399': slipstreamGauge(VELODROME_VOTER, VELO), // Velodrome
   },
   56: {
     '0x7b8a01b39d58278b5de7e48c8449c9f4f5170613': { ...univ3, verified: HELD }, // Uniswap
@@ -171,8 +196,9 @@ const PROFILES = {
     '0x77dcc9b09c6ae94cdc726540735682a38e18d690': univ3, // Wagmi
     '0x61ff993976682601a819a231837dd865382d8e9c': univ3, // 9mm
     '0x743e03cceb4af2efa3cc76838f6e8b50b63f184c': univ3, // Uniswap
-    // Shadow: off. Its gauge rewards accrue while the Sickle holds the NFT, only the holder can claim them, and the held build omits them.
-    '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406': ramsesV3, // Shadow
+    // Shadow: its gauge rewards accrue while the Sickle holds the NFT and only the holder can claim them, so every Shadow build goes
+    // through the pool's gauge when there is one (kind 'shadow'); there is no held build without it.
+    '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406': { ...ramsesV3, staked: SHADOW_STAKED }, // Shadow
   },
   999: {
     '0x6eda206207c09e5428f281761ddc0d300851fbc8': univ3, // Hyperswap
@@ -182,9 +208,9 @@ const PROFILES = {
     '0xcc9e3991360229fd13694022b9456d371f1a2568': slipstream, // Hybra new
   },
   8453: {
-    '0x827922686190790b37229fd06084350e74485b72': { ...slipstream, verified: HELD }, // Aerodrome
+    '0x827922686190790b37229fd06084350e74485b72': slipstreamGauge(AERODROME_VOTER, AERO, { ...slipstream, verified: HELD }), // Aerodrome
     '0xc741beb2156827704a1466575cca1cbf726a1178': slipstream, // Aerodrome
-    '0xe1f8cd9ac4e4a65f54f38a5cdafca44f6dd68b53': { ...slipstream, verified: HELD }, // Aerodrome new
+    '0xe1f8cd9ac4e4a65f54f38a5cdafca44f6dd68b53': slipstreamGauge(AERODROME_VOTER, AERO, { ...slipstream, verified: HELD }), // Aerodrome new
     '0xde151d5c92bfaa288db4b67c21cd55d5826bcc93': univ3, // BaseSwap
     '0x80c7dd17b01855a6d2347444a0fcc36136a314de': univ3, // Sushi
     '0x46a15b0b27311cedf172ab29e4f4766fbe7f4364': pancake('0xc6a2db661d5a5690172d8eb0a7dea2d3008665a3', '0x3055913c90fcc1a6ce9a358911721eeb942013a1'), // Pancake
@@ -225,11 +251,32 @@ export function setAllowUnverifiedProfiles(allow) {
 // Whether the page means a staked position: a pool index goes with a farm (MasterChef), whatever its value (0 is a pid too).
 const isStakedPool = poolData => poolData?.pid !== undefined && poolData?.pid !== null
 
-// The profile of an NFT manager for a held or a staked position, if that mode is enabled (verified) for it.
-function getProfile(chainId, nftManager, staked = false) {
-  const profile = PROFILES[Number(chainId)]?.[nftManager?.toLowerCase()]
-  if (!profile || (staked && !profile.staked)) return null
-  return profile.verified[staked ? 'staked' : 'held'] || allowUnverifiedProfiles ? profile : null
+/**
+ * What the page's poolData asks for, by the manager's profile: the profile and a kind.
+ *  held       - the NFT sits with the Sickle and the farm is the manager (the pages pass the pool as the staking address)
+ *  masterChef - staked in a MasterChefV3 under a pid
+ *  gauge      - staked in a Slipstream gauge (the staking address is not the pool, and there is no pid)
+ *  shadow     - Shadow: the gauge of the pool decides on chain (see loadShadow), whatever the staking address says
+ * Null when the manager's mode is not enabled (verified) or the page's shape fits none.
+ */
+function positionKind(chainId, poolData) {
+  const pool = poolData?.poolAddress?.toLowerCase()
+  const staking = poolData?.stakingAddress?.toLowerCase()
+  const nftManager = poolData?.nftManagerAddress?.toLowerCase()
+  if (!pool || !staking || !nftManager) return null
+  const profile = PROFILES[Number(chainId)]?.[nftManager]
+  if (!profile) return null
+  const farm = profile.staked
+  const enabled = staked => (profile.verified[staked ? 'staked' : 'held'] || allowUnverifiedProfiles) ? profile : null
+  if (farm?.shadow) return enabled(true) && { profile, kind: 'shadow' }
+  if (isStakedPool(poolData)) {
+    // Staked: the page's farm must be the manager's known MasterChef (the chain confirms it, and the pid, when the position is loaded).
+    const pid = Number(poolData.pid)
+    return farm?.masterChef && enabled(true) && staking === farm.masterChef && Number.isInteger(pid) && pid >= 0 ? { profile, kind: 'masterChef' } : null
+  }
+  if (staking !== pool && farm?.gauge) return enabled(true) && { profile, kind: 'gauge' }
+  // Held (unstaked) NFTs: pages pass the pool as the staking address. Other farms are other families.
+  return staking === pool && enabled(false) ? { profile, kind: 'held' } : null
 }
 
 const QUOTER_ABI = [{
@@ -392,6 +439,37 @@ const CONNECTOR_LENS_ABI = [{
   ],
 }]
 
+// Slipstream (Aerodrome, Velodrome): a pool's Voter knows its gauges; a gauge knows its NFT manager, its reward and the NFTs staked by an account.
+const VOTER_ABI = [
+  { name: 'isGauge', type: 'function', stateMutability: 'view', inputs: [{ name: '', type: 'address' }], outputs: [{ name: '', type: 'bool' }] },
+  { name: 'poolForGauge', type: 'function', stateMutability: 'view', inputs: [{ name: '', type: 'address' }], outputs: [{ name: '', type: 'address' }] },
+  // Shadow's Voter: the gauge of a pool, zero when it has none
+  { name: 'gaugeForPool', type: 'function', stateMutability: 'view', inputs: [{ name: '', type: 'address' }], outputs: [{ name: '', type: 'address' }] },
+]
+
+const SLIPSTREAM_GAUGE_ABI = [
+  { name: 'nft', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'address' }] },
+  { name: 'rewardToken', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'address' }] },
+  { name: 'stakedContains', type: 'function', stateMutability: 'view', inputs: [{ name: 'depositor', type: 'address' }, { name: 'tokenId', type: 'uint256' }], outputs: [{ name: '', type: 'bool' }] },
+  { name: 'earned', type: 'function', stateMutability: 'view', inputs: [{ name: 'account', type: 'address' }, { name: 'tokenId', type: 'uint256' }], outputs: [{ name: '', type: 'uint256' }] },
+]
+
+// Shadow's gauge (Ramses V3): rewards accrue to the NFT, by token.
+const SHADOW_GAUGE_ABI = [
+  { name: 'getRewardTokens', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'address[]' }] },
+  { name: 'earned', type: 'function', stateMutability: 'view', inputs: [{ name: 'token', type: 'address' }, { name: 'tokenId', type: 'uint256' }], outputs: [{ name: '', type: 'uint256' }] },
+]
+
+const CL_FACTORY_ABI = [
+  { name: 'getPool', type: 'function', stateMutability: 'view', inputs: [{ name: 'tokenA', type: 'address' }, { name: 'tokenB', type: 'address' }, { name: 'tickSpacing', type: 'int24' }], outputs: [{ name: '', type: 'address' }] },
+]
+
+// x33, the wrapper xSHADOW is claimed as while isUnlocked(): ratio() is the xSHADOW one x33 is worth (1e18 = 1).
+const X33_ABI = [
+  { name: 'isUnlocked', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'bool' }] },
+  { name: 'ratio', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'uint256' }] },
+]
+
 const SICKLE_APPROVED_ABI = [{
   name: 'approved',
   type: 'function',
@@ -407,17 +485,7 @@ const SICKLE_APPROVED_ABI = [{
  * @returns {boolean}
  */
 export function canBuildLocally(chainId, poolData) {
-  const id = Number(chainId)
-  const pool = poolData?.poolAddress?.toLowerCase()
-  const staking = poolData?.stakingAddress?.toLowerCase()
-  if (!pool || !staking || !getSickleChain(id)) return false
-  if (isStakedPool(poolData)) {
-    // Staked: the page's farm must be the manager's known MasterChef (the chain confirms it, and the pid, when the position is loaded).
-    const profile = getProfile(id, poolData.nftManagerAddress, true)
-    return !!profile && staking === profile.staked.masterChef && Number.isInteger(Number(poolData.pid)) && Number(poolData.pid) >= 0
-  }
-  // Held (unstaked) NFTs: pages pass the pool as the staking address. Gauges and other farms are other families.
-  return !!getProfile(id, poolData?.nftManagerAddress) && staking === pool
+  return !!getSickleChain(Number(chainId)) && !!positionKind(chainId, poolData)
 }
 
 /**
@@ -577,6 +645,7 @@ export async function buildExitToToken({ tokenOut = NATIVE_TOKEN, slippageBps = 
       try {
         candidate = await build(scale, true)
       } catch (e) {
+        if (isTransientSwapError(e)) throw e
         console.warn('No route around the position\'s pool:', e.message)
         break
       }
@@ -743,17 +812,18 @@ export async function planHarvest(ctx, claims, out, slippageBps, { keepOnError =
       const tiny = typeof route.amountInUsd === 'number' && Number.isFinite(route.amountInUsd) && route.amountInUsd < MIN_HARVEST_SWAP_VALUE_USD
       return tiny ? { keep: claim } : { route }
     } catch (error) {
-      const message = error?.message || ''
-      // One rule for dust: a claim the aggregator can't route (no route, or a zero output) and that is worth less than
-      // the minimum is kept, as the quote API does; a zero output is kept whatever it is worth.
-      if (/No swap route/.test(message)) {
+      // A service failure says nothing about the swap: the claim is not kept unswapped, the action is not built.
+      if (isTransientSwapError(error)) throw error
+      // One rule for dust: a claim the aggregator can't route and that is worth less than the minimum is kept, as the quote API does;
+      // a zero output is kept whatever it is worth.
+      if (error?.code === 'NO_ROUTE') {
         const usd = await dustValueUsd(request)
         if (usd !== null && usd < MIN_HARVEST_SWAP_VALUE_USD) return { keep: claim }
       }
-      const zeroOutput = error?.code === 'ZERO_OUTPUT' || /zero output amount|output amount is too small/i.test(message)
-      // Exits must not fail on a claim that can't be swapped: it is swept as-is.
-      if (!keepOnError && !zeroOutput) throw error
-      console.warn(`Keeping unswapped harvest token ${claim.token} after quote failure:`, message || error)
+      if (error?.code === 'ZERO_OUTPUT') return { keep: claim }
+      // Exits must not fail on a claim the aggregator says can't be swapped: it is swept as-is. Any other failure is the build's.
+      if (!keepOnError || !isUnswappable(error)) throw error
+      console.warn(`Keeping unswapped harvest token ${claim.token} after quote failure:`, error?.message || error)
       return { keep: claim }
     }
   }))
@@ -1143,7 +1213,7 @@ async function planRewardSwaps(ctx, state, inputs, rewards, tickLower, tickUpper
         throw full.find(r => !isDustFailure(r.reason)).reason
       }
       const lost = full.find(r => r.status === 'rejected')
-      if (lost && !/No swap route/.test(lost.reason?.message || '') && !isDustFailure(lost.reason)) throw lost.reason
+      if (lost && !isDustFailure(lost.reason)) throw lost.reason
       let legs = live
       if (live.length === 2) {
         let split = sizeSplit(inventory, x, live[0].route, live[1].route, rn, rd)
@@ -1177,7 +1247,7 @@ async function planRewardSwaps(ctx, state, inputs, rewards, tickLower, tickUpper
 }
 
 // A quote the aggregator refuses for being too small to price (no route, a zero output, an absurd price impact on dust), not a failed request.
-const isDustFailure = e => !!e && (e.code === 'ZERO_OUTPUT' || /No swap route|zero output amount|output amount is too small/i.test(e.message || '') || (e.priceImpactTooHigh && e.amountInUsd < MAX_SKIPPED_ZAP_SWAP_USD))
+const isDustFailure = e => !!e && (e.code === 'ZERO_OUTPUT' || e.code === 'NO_ROUTE' || (e.priceImpactTooHigh && e.amountInUsd < MAX_SKIPPED_ZAP_SWAP_USD))
 
 // The part of reward `x` to swap into token0, for the quoted rates o0/i0 (token0 per reward) and o1/i1, given the pool tokens held (a0, a1):
 // the inventory is in the range's ratio R = rn/rd of token1 per token0 when a1 + (x - s0) o1/i1 = R (a0 + s0 o0/i0), so
@@ -1324,11 +1394,11 @@ async function succeeds(ctx, account, data) {
 }
 
 async function loadPosition(chainId, poolData, nftId, provider, account) {
-  if (!canBuildLocally(chainId, poolData)) throw new Error('Local Sickle builder does not support this pool')
   const chain = getSickleChain(chainId)
+  const resolved = chain && positionKind(chainId, poolData)
+  if (!resolved) throw new Error('Local Sickle builder does not support this pool')
+  const { profile, kind } = resolved
   const nftManager = poolData.nftManagerAddress.toLowerCase()
-  const staked = isStakedPool(poolData)
-  const profile = getProfile(chainId, nftManager, staked)
   const family = FAMILIES[profile.family]
   const { layout } = family
   const tokenId = BigInt(nftId)
@@ -1349,26 +1419,29 @@ async function loadPosition(chainId, poolData, nftId, provider, account) {
     tokens: [address(words[layout.token0]), address(words[layout.token1])],
     // The farm a claim is made on (NftPosition.farm), before any off-chain claim moves it: a held NFT's farm is its manager.
     farm: { stakingContract: nftManager, poolIndex: 0n },
-    // Staked in a gauge / MasterChef: the farm stays there and no Merkl claim is added (only held NFTs take one).
-    staked,
-    // The strategy's own reward tokens, in the order the farm lists them, and what is pending of them ([{ token, amount }]).
-    // None for a held NFT; a gauge or MasterChef fills them in.
+    // Staked in a gauge / MasterChef (or Shadow's gauge farm): the farm stays there and no Merkl claim is added (only held NFTs take one).
+    staked: kind !== 'held',
+    // The strategy's own reward tokens, in the order the farm lists them, and what is pending of them ([{ token, amount }], as claimed).
+    // None for a held NFT; a gauge or MasterChef fills them in. `lpFees` (whether the claim collects the LP fees) and `claimData` (the farm's
+    // claim extraData) override the profile's for the same reason.
     rewardTokens: [],
     rewards: [],
     // The Merkl claims this action makes ([{ token, amount (pending), total (cumulative), proofs }]), see loadMerkl.
     merkl: [],
   }
-  if (staked) await loadStaked(ctx, poolData, account)
+  if (kind === 'masterChef') await loadMasterChef(ctx, poolData, account)
+  else if (kind === 'gauge') await loadSlipstreamGauge(ctx, poolData, account)
+  else if (kind === 'shadow') await loadShadow(ctx, poolData, account)
   return ctx
 }
 
 // A position staked in a PancakeSwap V3 MasterChefV3: the page's word is not taken for it. The chain must say the NFT sits in the
 // known MasterChef of this manager, that a Sickle staked it there (and, when the wallet is known, that it is the wallet's own) and
 // under the pool index the page gave, in the pool the page gave. Then the farm, the reward and its pending amount follow the chain.
-async function loadStaked(ctx, poolData, account) {
+async function loadMasterChef(ctx, poolData, account) {
   const { masterChef, rewardToken, poolFactory } = ctx.profile.staked
   const { client, tokenId, nftManager, chain } = ctx
-  const refuse = why => { throw new Error(`Cannot build for NFT #${tokenId}: ${why}`) }
+  const refuse = refuser(ctx)
   if (!chain.connectorLens || !chain.connectorRegistry || !chain.factory) refuse(`no staked-position lens known on chain ${ctx.chainId}`)
 
   const [owner, info, chefNft] = await Promise.all([
@@ -1406,6 +1479,131 @@ async function loadStaked(ctx, poolData, account) {
   ctx.rewards = [{ token: rewardToken, amount: position.tokenRewards[0] ?? 0n }].filter(r => r.amount > 0n)
 }
 
+const refuser = ctx => why => { throw new Error(`Cannot build for NFT #${ctx.tokenId}: ${why}`) }
+
+// A position staked in a Slipstream gauge (Aerodrome, Velodrome). Nothing the page says is taken at its word: its gauge must be one of the
+// profile's Voter, for the pool the position is in (derived from the manager's own factory, not from the page), of this manager and
+// paying the expected reward; the NFT must sit in it, staked by the Sickle of the wallet. Killed gauges pass (they pay out and give the NFT back).
+async function loadSlipstreamGauge(ctx, poolData, account) {
+  const { voter, rewardToken } = ctx.profile.staked.gauge
+  const { client, tokenId, nftManager, chain } = ctx
+  const refuse = refuser(ctx)
+  const gauge = poolData.stakingAddress.toLowerCase()
+  if (!chain.factory) refuse(`no SickleFactory known on chain ${ctx.chainId}`)
+  // A gauge has no getter for who staked an NFT, only stakedContains(depositor, id): the depositor has to be the wallet's Sickle.
+  if (!account) refuse('the wallet address is needed to find its Sickle')
+
+  const read = (address, abi, functionName, args = []) => client.readContract({ address, abi, functionName, args })
+  const [sickle, owner, isGauge, gaugePool, gaugeNft, gaugeReward, factory] = await Promise.all([
+    read(chain.factory, SICKLE_FACTORY_ABI, 'sickles', [account]),
+    read(nftManager, NFT_MANAGER_ABI, 'ownerOf', [tokenId]),
+    read(voter, VOTER_ABI, 'isGauge', [gauge]),
+    read(voter, VOTER_ABI, 'poolForGauge', [gauge]),
+    read(gauge, SLIPSTREAM_GAUGE_ABI, 'nft'),
+    read(gauge, SLIPSTREAM_GAUGE_ABI, 'rewardToken'),
+    read(nftManager, POOL_ABI, 'factory'),
+  ])
+  if (sickle === zeroAddress) refuse('your wallet has no Sickle')
+  if (!isGauge) refuse(`${gauge} is not a gauge of the protocol's Voter`)
+  if (gaugePool.toLowerCase() !== ctx.pool) refuse(`${gauge} is the gauge of ${gaugePool}, not of ${poolData.poolAddress}`)
+  if (gaugeNft.toLowerCase() !== nftManager) refuse(`${gauge} is not a gauge of this NFT manager`)
+  if (gaugeReward.toLowerCase() !== rewardToken) refuse(`${gauge} pays ${gaugeReward}, not the expected reward`)
+  const pool = await read(factory, CL_FACTORY_ABI, 'getPool', [ctx.tokens[0], ctx.tokens[1], ctx.key])
+  if (pool.toLowerCase() !== ctx.pool) refuse(`the position is in pool ${pool}, not ${poolData.poolAddress}`)
+  if (owner.toLowerCase() !== gauge) refuse('it is not staked in the gauge')
+  const [contains, earned] = await Promise.all([
+    read(gauge, SLIPSTREAM_GAUGE_ABI, 'stakedContains', [sickle, tokenId]),
+    read(gauge, SLIPSTREAM_GAUGE_ABI, 'earned', [sickle, tokenId]),
+  ])
+  if (!contains) refuse('it was not staked by your wallet\'s Sickle')
+
+  ctx.holder = sickle
+  // The gauge keeps the LP fees (lpFeesShare 0): nothing to collect.
+  ctx.lpFees = false
+  ctx.farm = { stakingContract: gauge, poolIndex: 0n }
+  ctx.rewardTokens = [rewardToken]
+  ctx.rewards = [{ token: rewardToken, amount: earned }].filter(r => r.amount > 0n)
+}
+
+// Shadow (Ramses V3): the NFT stays with the Sickle, and the pool's gauge pays rewards to whoever holds it, so a claim has to name the gauge as
+// the farm (a held build, with the manager as the farm, would leave them unclaimed). The gauge is looked up from the pool in Shadow's Voter,
+// whatever staking address the page gave (the pool, or the gauge); a pool without a gauge is a plain held position.
+async function loadShadow(ctx, poolData, account) {
+  const { voter, poolFactory, rewardToken } = ctx.profile.staked.shadow
+  const { client, tokenId, nftManager, chain } = ctx
+  const refuse = refuser(ctx)
+  const staking = poolData.stakingAddress.toLowerCase()
+  const read = (address, abi, functionName, args = []) => client.readContract({ address, abi, functionName, args })
+
+  const [pool, gaugeOfPool, holderAddress] = await Promise.all([
+    read(poolFactory, CL_FACTORY_ABI, 'getPool', [ctx.tokens[0], ctx.tokens[1], ctx.key]),
+    read(voter, VOTER_ABI, 'gaugeForPool', [ctx.pool]),
+    holder(ctx),
+  ])
+  if (pool.toLowerCase() !== ctx.pool) refuse(`the position is in pool ${pool}, not ${poolData.poolAddress}`)
+  const gauge = gaugeOfPool.toLowerCase()
+  if (gauge === zeroAddress) {
+    if (staking !== ctx.pool && staking !== zeroAddress) refuse(`${poolData.stakingAddress} is not a gauge of this pool`)
+    ctx.staked = false
+    return
+  }
+  if (staking !== ctx.pool && staking !== gauge) refuse(`${poolData.stakingAddress} is not the gauge of ${poolData.poolAddress}`)
+  const [isGauge, gaugePool] = await Promise.all([
+    read(voter, VOTER_ABI, 'isGauge', [gauge]),
+    read(voter, VOTER_ABI, 'poolForGauge', [gauge]),
+  ])
+  if (!isGauge || gaugePool.toLowerCase() !== ctx.pool) refuse(`${gauge} is not a gauge of the protocol's Voter for this pool`)
+  if (!chain.factory) refuse(`no SickleFactory known on chain ${ctx.chainId}`)
+  // The gauge pays the holder: it has to be a Sickle, the wallet's own when the wallet is known.
+  const [admin, accountSickle] = await Promise.all([
+    read(chain.factory, SICKLE_FACTORY_ABI, 'admins', [holderAddress]),
+    account ? read(chain.factory, SICKLE_FACTORY_ABI, 'sickles', [account]) : null,
+  ])
+  if (admin === zeroAddress) refuse(`${holderAddress} that holds it is not a Sickle`)
+  if (accountSickle && accountSickle.toLowerCase() !== holderAddress.toLowerCase()) refuse('it is held by a Sickle that is not your wallet\'s')
+
+  // The strategy's rewards (ShadowV3Connector claim list): xSHADOW, then the gauge's reward tokens in ascending address order. The quote API
+  // takes them from its index; here, from the gauge's list, plus a pool token it is known to owe the NFT. What the index holds of tokens
+  // the gauge no longer lists (no pending reward) is left out.
+  const listed = (await read(gauge, SHADOW_GAUGE_ABI, 'getRewardTokens')).map(t => t.toLowerCase())
+  const candidates = [...new Set([rewardToken, ...listed, ...ctx.tokens])]
+  const pending = await Promise.all(candidates.map(token => read(gauge, SHADOW_GAUGE_ABI, 'earned', [token, tokenId])))
+  const earned = new Map(candidates.map((token, i) => [token, pending[i]]))
+  const others = candidates.filter(t => t !== rewardToken && (listed.includes(t) || earned.get(t) > 0n)).sort()
+  const rewardTokens = [rewardToken, ...others]
+
+  // xSHADOW is claimed converted (x33, or SHADOW while x33 is locked), in first place; the other rewards follow in the list's order.
+  const rewards = []
+  if (earned.get(rewardToken) > 0n) rewards.push(await convertShadowRewards(client, ctx.profile.staked.shadow, earned.get(rewardToken)))
+  for (const token of others) rewards.push({ token, amount: earned.get(token) })
+
+  ctx.farm = { stakingContract: gauge, poolIndex: 0n }
+  ctx.lpFees = false
+  ctx.rewardTokens = rewardTokens
+  ctx.rewards = rewards.filter(r => r.amount > 0n)
+  ctx.claimData = encodeAbiParameters(
+    [{ type: 'tuple', components: [{ name: 'rewardTokens', type: 'address[]' }, { name: 'behavior', type: 'uint8' }] }],
+    [{ rewardTokens, behavior: 0 }],
+  )
+}
+
+/**
+ * What Shadow's connector turns a pending xSHADOW reward into when it claims (FarmRewardClaimConversion): x33 while it is unlocked,
+ * priced by its ratio(), else SHADOW at 1/2. The quote API's arithmetic: the ratio rounded down to 3 decimals, applied to the amount in thousandths.
+ * @returns {Promise<{ token: string, amount: bigint }>}
+ */
+export async function convertShadowRewards(client, { x33, shadow, xshadowAs }, amount) {
+  const unlocked = xshadowAs !== 'shadow' && await client.readContract({ address: x33, abi: X33_ABI, functionName: 'isUnlocked' })
+  let token = shadow
+  let ratio = 0.5
+  if (unlocked) {
+    token = x33
+    ratio = 1 / Number(formatEther(await client.readContract({ address: x33, abi: X33_ABI, functionName: 'ratio' })))
+  }
+  const thousandths = BigInt(Math.floor(Math.floor(ratio * 1000) / 1000 * 1000))
+  return { token, amount: amount * thousandths / 1000n }
+}
+
 // The NFT's holder: the Sickle, which collects the fees and runs the swaps.
 async function holder(ctx) {
   if (!ctx.holder) ctx.holder = ctx.client.readContract({ address: ctx.nftManager, abi: NFT_MANAGER_ABI, functionName: 'ownerOf', args: [ctx.tokenId] })
@@ -1440,7 +1638,7 @@ async function collectedFees(ctx) {
 
 // Whether the held position's claim collects the LP fees (lpFeesShare > 0 in the quote API's farm config).
 function lpFees(ctx) {
-  return ctx.profile.lpFees !== false
+  return ctx.lpFees ?? ctx.profile.lpFees !== false
 }
 
 // The claims of an action in the quote API's order (buildRewardClaims): the strategy's rewards and the LP fees, merged by
@@ -1488,6 +1686,8 @@ async function buildWithMerkl({ chainId, poolData, nftId, provider, account, onN
   try {
     data = await build(ctx)
   } catch (e) {
+    // A swap service failure is not Merkl's: building without the claim would only hide it (and drop the claim for nothing).
+    if (isTransientSwapError(e)) throw e
     console.warn('Building the action with the Merkl claim failed, building it without:', e)
     ctx.merkl = []
     const bare = await build(ctx)
@@ -1540,7 +1740,7 @@ function simpleHarvest(ctx, claims) {
 
 // The farm's own claim extraData, wrapped by the Merkl claim (MerklFarmConnector.farmClaimExtraData): the cumulative amounts and proofs.
 function claimExtraData(ctx, claims) {
-  const base = ctx.profile.claimExtraData?.(ctx) ?? '0x'
+  const base = ctx.claimData ?? ctx.profile.claimExtraData?.(ctx) ?? '0x'
   const merkl = claims.filter(c => c.merkl)
   if (merkl.length === 0) return base
   return encodeAbiParameters(MERKL_CLAIM_EXTRA_DATA_ABI, [{
