@@ -11,7 +11,17 @@ const adapter = new ethers.utils.Interface([
   'function LEAF_MESSAGE_ORCHESTRATOR() view returns (address)'
 ])
 const rootVoter = new ethers.utils.Interface(['function TOKEN() view returns (address)'])
-const clRewards = new ethers.utils.Interface(['function earned(address,uint256[]) view returns (uint256)'])
+const clRewards = new ethers.utils.Interface([
+  'function earned(address,uint256[]) view returns (uint256)',
+  'function claimEmissions(address,address,uint256[])'
+])
+
+function encodeClaimEmissions (position, account, gaugeAbi) {
+  if (position && position.kind === 'cl' && position.staked && position.id != null) {
+    return clRewards.encodeFunctionData('claimEmissions', [account, account, [position.id]])
+  }
+  return gaugeAbi.encodeFunctionData('claimEmissions', [account, account])
+}
 
 function address (value) {
   try { return value && value.toLowerCase() !== ethers.constants.AddressZero ? ethers.utils.getAddress(value) : null } catch (_) { return null }
@@ -40,4 +50,4 @@ async function resolveAeroRewardToken (batch, chainId, voter, receipt) {
   return address(reward)
 }
 
-export { resolveAeroRewardToken, clRewards }
+export { resolveAeroRewardToken, clRewards, encodeClaimEmissions }

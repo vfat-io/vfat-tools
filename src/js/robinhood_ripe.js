@@ -214,16 +214,36 @@ const state = {
 }
 
 async function rpcRequest (method, params) {
-  const response = await fetch(ROBINHOOD_RPC_URL, {
-    method: 'POST',
-    headers: {'content-type': 'application/json'},
-    body: JSON.stringify({jsonrpc: '2.0', id: 1, method, params})
-  })
+  let lastError
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    const timer = controller ? setTimeout(() => controller.abort(), 20000) : null
+    try {
+      const response = await fetch(ROBINHOOD_RPC_URL, {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({jsonrpc: '2.0', id: 1, method, params}),
+        ...(controller ? {signal: controller.signal} : {})
+      })
 
-  if (!response.ok) throw new Error(`Robinhood RPC returned ${response.status}`)
-  const body = await response.json()
-  if (body.error) throw new Error(body.error.message || 'Robinhood RPC request failed')
-  return body.result
+      if (!response.ok) {
+        const err = new Error(`Robinhood RPC returned ${response.status}`)
+        if (response.status >= 500 || response.status === 429) err.retryable = true
+        throw err
+      }
+      const body = await response.json()
+      if (body.error) throw new Error(body.error.message || 'Robinhood RPC request failed')
+      return body.result
+    } catch (error) {
+      lastError = error?.name === 'AbortError' ? Object.assign(new Error('Robinhood RPC request timed out'), {retryable: true}) : error
+      const isNetwork = error instanceof TypeError || lastError.retryable
+      if (!isNetwork || attempt === 2) throw lastError
+      await new Promise(resolve => setTimeout(resolve, 400 * (2 ** attempt)))
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+  throw lastError
 }
 
 async function ethCall (to, data) {
@@ -414,6 +434,16 @@ function formatTokenAmount (amount, decimals, maximumFractionDigits = 4) {
   const whole = raw / base
   const fraction = (raw % base).toString().padStart(Number(decimals), '0').slice(0, maximumFractionDigits).replace(/0+$/, '')
   return fraction ? `${whole.toLocaleString()}.${fraction}` : whole.toLocaleString()
+}
+
+function formatInputAmount (amount, decimals) {
+  const raw = BigInt(amount)
+  const dec = Number(decimals)
+  const base = pow10(dec)
+  const whole = raw / base
+  if (dec === 0) return whole.toString()
+  const fraction = (raw % base).toString().padStart(dec, '0').replace(/0+$/, '')
+  return fraction ? `${whole.toString()}.${fraction}` : whole.toString()
 }
 
 function formatUsd (value) {
@@ -648,7 +678,8 @@ async function ensureRobinhoodChain () {
   try {
     await state.eip1193.request({method: 'wallet_switchEthereumChain', params: [{chainId: ROBINHOOD_CHAIN_ID}]})
   } catch (error) {
-    if (error.code !== 4902) throw error
+    const code = error?.code ?? error?.data?.originalError?.code
+    if (code !== 4902) throw error
     await state.eip1193.request({
       method: 'wallet_addEthereumChain',
       params: [{
@@ -850,7 +881,7 @@ function renderActionDialog () {
   const submitButton = document.getElementById('ripe-action-submit')
   const approveButton = document.getElementById('ripe-action-approve')
   maxButton.addEventListener('click', () => {
-    input.value = formatTokenAmount(available, farm.decimals, farm.decimals)
+    input.value = formatInputAmount(available, farm.decimals)
     state.action.amount = input.value
     updateActionControls()
   })
@@ -946,9 +977,7 @@ async function approveAction () {
       setStatus(`Approval is still pending for ${farm.symbol}. Wait for confirmation before depositing.`, true)
     }
   } catch (error) {
-    state.action.pendingApproval = false
-    button.disabled = false
-    button.textContent = '[ approve ]'
+    if (state.action) { state.action.pendingApproval = false; renderActionDialog() }
     setStatus(`Approval failed: ${error.message || 'request rejected'}`, true)
   }
 }

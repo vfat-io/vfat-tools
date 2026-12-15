@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { ethers } from 'ethers'
-import { resolveAeroRewardToken, clRewards } from '../src/js/aero_rewards.mjs'
+import { resolveAeroRewardToken, clRewards, encodeClaimEmissions } from '../src/js/aero_rewards.mjs'
 
 const address = number => ethers.utils.getAddress(ethers.utils.hexZeroPad(ethers.utils.hexlify(number), 20))
 const [leaf, leafOrchestrator, adapter, rootOrchestrator, rootVoter, receipt, reward] = [1, 2, 3, 4, 5, 6, 7].map(address)
@@ -70,11 +70,35 @@ test('invalid token addresses and transport failures cannot select a sweep token
 })
 
 test('CL reward reads select one NFT using the deployed array overload', () => {
-  const deployed = new ethers.utils.Interface(['function earned(address,uint256[]) view returns(uint256)'])
+  const deployed = new ethers.utils.Interface([
+    'function earned(address,uint256[]) view returns(uint256)',
+    'function claimEmissions(address,address,uint256[])'
+  ])
   for (const id of ['1', '9007199254740993']) {
     const call = deployed.parseTransaction({ data: clRewards.encodeFunctionData('earned', [leaf, [id]]) })
     assert.equal(call.signature, 'earned(address,uint256[])')
     assert.equal(call.args[0], leaf)
     assert.deepEqual(call.args[1].map(String), [id])
+
+    const gaugeAbi = new ethers.utils.Interface(['function claimEmissions(address,address)'])
+    const clClaim = deployed.parseTransaction({
+      data: encodeClaimEmissions({ kind: 'cl', staked: true, id }, leaf, gaugeAbi)
+    })
+    assert.equal(clClaim.signature, 'claimEmissions(address,address,uint256[])')
+    assert.equal(clClaim.args[0], leaf)
+    assert.equal(clClaim.args[1], leaf)
+    assert.deepEqual(clClaim.args[2].map(String), [id])
+
+    const v2Claim = gaugeAbi.parseTransaction({
+      data: encodeClaimEmissions({ kind: 'v2', staked: true }, leaf, gaugeAbi)
+    })
+    assert.equal(v2Claim.signature, 'claimEmissions(address,address)')
+    assert.equal(v2Claim.args[0], leaf)
+    assert.equal(v2Claim.args[1], leaf)
+
+    const deferredClaim = gaugeAbi.parseTransaction({
+      data: encodeClaimEmissions({ kind: 'cl', staked: false, deferred: true, id: null }, leaf, gaugeAbi)
+    })
+    assert.equal(deferredClaim.signature, 'claimEmissions(address,address)')
   }
 })

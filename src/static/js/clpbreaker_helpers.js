@@ -3,12 +3,12 @@ const GENERAL_NFT_MANAGER_ABI = [{ "inputs": [{ "internalType": "address", "name
 
 //LP FACTORIES ARRAY
 const ClpFactories = [
-  { network: "Arbitrum", name: "Ramses CL200 NFT", clFactoryAddress: "0xAA2cd7477c451E703f3B9Ba5663334914763edF8", nftAddress: "0xAA277CB7914b7e5514946Da92cb9De332Ce610EF", abi: GENERAL_NFT_MANAGER_ABI },
-  { network: "Arbitrum", name: "UNI V3 POS", clFactoryAddress: "0x1F98431c8aD98523631AE4a59f267346ea31F984", nftAddress: "0xC36442b4a4522E871399CD717aBDD847Ab11FE88", abi: GENERAL_NFT_MANAGER_ABI },
+  { network: "Arbitrum Mainnet", name: "Ramses CL200 NFT", clFactoryAddress: "0xAA2cd7477c451E703f3B9Ba5663334914763edF8", nftAddress: "0xAA277CB7914b7e5514946Da92cb9De332Ce610EF", abi: GENERAL_NFT_MANAGER_ABI },
+  { network: "Arbitrum Mainnet", name: "UNI V3 POS", clFactoryAddress: "0x1F98431c8aD98523631AE4a59f267346ea31F984", nftAddress: "0xC36442b4a4522E871399CD717aBDD847Ab11FE88", abi: GENERAL_NFT_MANAGER_ABI },
   { network: "Base", name: "Aero CL200 NFT", clFactoryAddress: "0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A", nftAddress: "0x827922686190790b37229fd06084350E74485b72", abi: GENERAL_NFT_MANAGER_ABI },
   { network: "Base", name: "Aero CL100 NFT", clFactoryAddress: "0x9592CD9B267748cbfBDe90Ac9F7DF3c437A6d51B", nftAddress: "0xc741beb2156827704A1466575ccA1cBf726a1178", abi: GENERAL_NFT_MANAGER_ABI },
   { network: "Base", name: "Aero CL50 NFT", clFactoryAddress: "0xf8f2eB4940CFE7d13603DDDD87f123820Fc061Ef", nftAddress: "0xe1f8cd9AC4e4A65F54f38a5CdAfCA44f6dD68b53", abi: GENERAL_NFT_MANAGER_ABI },
-  { network: "Cronos", name: "VVS V3 Positions", clFactoryAddress: "0x40aB11c64E9fF5368F09343Ac860dAfA34e14C35", nftAddress: "0xc2DDB059FEc2afa593dFF9c70Fda2cfABe9b4eC8", abi: GENERAL_NFT_MANAGER_ABI },
+  { network: "Cronos Mainnet", name: "VVS V3 Positions", clFactoryAddress: "0x40aB11c64E9fF5368F09343Ac860dAfA34e14C35", nftAddress: "0xc2DDB059FEc2afa593dFF9c70Fda2cfABe9b4eC8", abi: GENERAL_NFT_MANAGER_ABI },
   { network: "Binance Smart Chain Mainnet", name: "Pancake V3 NFT", clFactoryAddress: "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865", nftAddress: "0x46a15b0b27311cedf172ab29e4f4766fbe7f4364", abi: GENERAL_NFT_MANAGER_ABI },
   { network: "Ethereum Mainnet", name: "Pancake V3 NFT", clFactoryAddress: "0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865", nftAddress: "0x46a15b0b27311cedf172ab29e4f4766fbe7f4364", abi: GENERAL_NFT_MANAGER_ABI },
   { network: "Ethereum Mainnet", name: "Uniswap V3 NFT", clFactoryAddress: "0x1F98431c8aD98523631AE4a59f267346ea31F984", nftAddress: "0xC36442b4a4522E871399CD717aBDD847Ab11FE88", abi: GENERAL_NFT_MANAGER_ABI },
@@ -16,11 +16,11 @@ const ClpFactories = [
   { network: "Linea", name: "NILE CL POS", clFactoryAddress: "0xAAA32926fcE6bE95ea2c51cB4Fcb60836D320C42", nftAddress: "0xAAA78E8C4241990B4ce159E105dA08129345946A", abi: GENERAL_NFT_MANAGER_ABI },
   { network: "Linea", name: "ETHEREX CL POS", clFactoryAddress: "0xAe334f70A7FC44FCC2df9e6A37BC032497Cf80f1", nftAddress: "0xA04A9F0a961f8fcc4a94bCF53e676B236cBb2F58", abi: GENERAL_NFT_MANAGER_ABI },
   { network: "Optimistic Ethereum", name: "Velo CL100 NFT", clFactoryAddress: "0x548118C7E0B865C2CfA94D15EC86B666468ac758", nftAddress: "0xbB5DFE1380333CEE4c2EeBd7202c80dE2256AdF4", abi: GENERAL_NFT_MANAGER_ABI },
-  { network: "Mode", name: "Velo CL100 NFT", clFactoryAddress: "0x04625B046C69577EfC40e6c0Bb83CDBAfab5a55F", nftAddress: "0x991d5546C4B442B4c5fdc4c8B8b8d131DEB24702", abi: GENERAL_NFT_MANAGER_ABI },
-  { network: "Sonic", name: "Shadow V3 Positions NFT", clFactoryAddress: "0xcD2d0637c94fe77C2896BbCBB174cefFb08DE6d7", nftAddress: "0x12E66C8F215DdD5d48d150c8f46aD0c6fB0F4406", abi: GENERAL_NFT_MANAGER_ABI },
-  { network: "Sonic", name: "SwapX V3 Positions NFT", clFactoryAddress: "0x8121a3F8c4176E9765deEa0B95FA2BDfD3016794", nftAddress: "0xd82Fe82244ad01AaD671576202F9b46b76fAdFE2", abi: GENERAL_NFT_MANAGER_ABI },
-  { network: "Hyperevm", name: "Kittenswap V3 Positions NFT", clFactoryAddress: "0x5f95E92c338e6453111Fc55ee66D4AafccE661A7", nftAddress: "0x9ea4459c8DefBF561495d95414b9CF1E2242a3E2", abi: GENERAL_NFT_MANAGER_ABI },
-  { network: "Hyperevm", name: "Kittenswap V3 Positions NFT-V1", clFactoryAddress: "0x2E08F5Ff603E4343864B14599CAeDb19918BDCaF", nftAddress: "0xb9201e89f94a01ff13ad4caecf43a2e232513754", abi: GENERAL_NFT_MANAGER_ABI },
+  { network: "Mode Mainnet", name: "Velo CL100 NFT", clFactoryAddress: "0x04625B046C69577EfC40e6c0Bb83CDBAfab5a55F", nftAddress: "0x991d5546C4B442B4c5fdc4c8B8b8d131DEB24702", abi: GENERAL_NFT_MANAGER_ABI },
+  { network: "Sonic Mainnet", name: "Shadow V3 Positions NFT", clFactoryAddress: "0xcD2d0637c94fe77C2896BbCBB174cefFb08DE6d7", nftAddress: "0x12E66C8F215DdD5d48d150c8f46aD0c6fB0F4406", abi: GENERAL_NFT_MANAGER_ABI },
+  { network: "Sonic Mainnet", name: "SwapX V3 Positions NFT", clFactoryAddress: "0x8121a3F8c4176E9765deEa0B95FA2BDfD3016794", nftAddress: "0xd82Fe82244ad01AaD671576202F9b46b76fAdFE2", abi: GENERAL_NFT_MANAGER_ABI },
+  { network: "HyperEVM", name: "Kittenswap V3 Positions NFT", clFactoryAddress: "0x5f95E92c338e6453111Fc55ee66D4AafccE661A7", nftAddress: "0x9ea4459c8DefBF561495d95414b9CF1E2242a3E2", abi: GENERAL_NFT_MANAGER_ABI },
+  { network: "HyperEVM", name: "Kittenswap V3 Positions NFT-V1", clFactoryAddress: "0x2E08F5Ff603E4343864B14599CAeDb19918BDCaF", nftAddress: "0xb9201e89f94a01ff13ad4caecf43a2e232513754", abi: GENERAL_NFT_MANAGER_ABI },
 ]
 
 //delay function for the loops

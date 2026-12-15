@@ -1,5 +1,6 @@
 /* Raphael Exchange on Robinhood Chain: official RPC reads and direct EIP-1193 writes only. */
 const { ethers } = require('ethers')
+import { formatEstimatedAmount } from './estimated_amount.mjs'
 
 document.addEventListener('DOMContentLoaded', function () { Raphael.start().catch(Raphael.fatal) })
 
@@ -544,7 +545,9 @@ const Raphael = (function () {
     // Typing one side fills the other from the live reserve ratio; the router
     // quote then reports the exact amounts the pool would take.
     const pairFrom = function (source, target, targetDecimals, factor) {
-      if (!farm.stable && Number.isFinite(factor) && factor > 0 && /^\d+(\.\d+)?$/.test(source.value)) target.value = (Number(source.value) * factor).toFixed(Math.min(8, targetDecimals)).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '')
+      if (!farm.stable && Number.isFinite(factor) && factor > 0 && /^\d+(\.\d+)?$/.test(source.value)) {
+        target.value = formatEstimatedAmount(Number(source.value) * factor, Math.min(8, targetDecimals))
+      }
       quote()
     }
     const quote = function () {

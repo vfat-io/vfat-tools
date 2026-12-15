@@ -53,6 +53,36 @@ export function encodeTransactionData(callData) {
   })
 }
 
+export function parseChainId(chainIdValue) {
+  if (typeof chainIdValue === 'number') {
+    if (Number.isInteger(chainIdValue) && chainIdValue > 0) return chainIdValue
+    throw new Error(`Invalid chain ID: ${chainIdValue}`)
+  }
+  const raw = String(chainIdValue ?? '').trim()
+  if (!raw) throw new Error('Wallet did not return a chain ID')
+  const parsed = raw.startsWith('0x') || raw.startsWith('0X') ? parseInt(raw, 16) : Number(raw)
+  if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`Invalid chain ID: ${chainIdValue}`)
+  return parsed
+}
+
+export function formatHexQuantity(value) {
+  if (value === undefined || value === null || value === '') return '0x0'
+  if (typeof value === 'bigint') {
+    if (value < 0n) throw new Error('Transaction value cannot be negative')
+    return `0x${value.toString(16)}`
+  }
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value < 0) throw new Error(`Invalid transaction value: ${value}`)
+    return `0x${value.toString(16)}`
+  }
+  const s = String(value).trim()
+  if (!s) return '0x0'
+  if (/^0x[0-9a-fA-F]+$/u.test(s)) return s
+  const big = BigInt(s)
+  if (big < 0n) throw new Error('Transaction value cannot be negative')
+  return `0x${big.toString(16)}`
+}
+
 /**
  * Initialize wallet provider and get connection details
  * @param {boolean} requireSdk - Whether the action needs the Sickle SDK (false for locally built actions)
@@ -69,9 +99,12 @@ export async function initializeWalletProvider(requireSdk = true) {
   }
 
   const walletAddress = window.appKit.getAddress()
-  const provider = await window.appKit.getWalletProvider()
+  const provider = (await window.appKit.getWalletProvider()) || window.store?.eip155
+  if (!provider || typeof provider.request !== 'function') {
+    throw new Error('Wallet provider unavailable. Please reconnect your wallet.')
+  }
   const chainIdHex = await provider.request({ method: 'eth_chainId' })
-  const chainId = parseInt(chainIdHex, 16)
+  const chainId = parseChainId(chainIdHex)
 
   return { walletAddress, provider, chainId }
 }
@@ -117,7 +150,7 @@ export async function simulateTransaction(provider, walletAddress, callData, enc
         from: callData.from || walletAddress,
         to: callData.address,
         data: encodedData,
-        value: callData.value || '0x0',
+        value: formatHexQuantity(callData.value),
       }, 'latest'],
     })
     console.log('✅ Simulation successful')
@@ -143,7 +176,7 @@ export async function sendTransaction(provider, walletAddress, callData, encoded
       from: walletAddress,
       to: callData.address,
       data: encodedData,
-      value: callData.value || '0x0',
+      value: formatHexQuantity(callData.value),
     }],
   })
   return tx
@@ -180,14 +213,15 @@ export async function waitForTransaction(provider, txHash, maxAttempts = 60) {
  * @returns {boolean} True if successful, false otherwise
  */
 export function handleTransactionReceipt(receipt, txHash, operationType) {
-  const successMessage = SUCCESS_MESSAGES[operationType]
-  
+  let successMessage = SUCCESS_MESSAGES[operationType]
+
   if (!successMessage) {
     console.error('Unknown operation type:', operationType)
-    operationType = 'Operation'
+    successMessage = 'Operation completed successfully!'
   }
-  
-  if (receipt.status === '0x1') {
+
+  const succeeded = receipt != null && (receipt.status === 'success' || Number(receipt.status) === 1)
+  if (succeeded) {
     console.log(`✅ ${successMessage}`)
     alert(`✅ ${successMessage}\n\nTx Hash: ${txHash}`)
     setTimeout(() => location.reload(), 2000)

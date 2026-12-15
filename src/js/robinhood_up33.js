@@ -45,7 +45,7 @@ const Up33 = (function () {
   const multicallAbi = ['function aggregate3((address target,bool allowFailure,bytes callData)[] calls) view returns((bool success,bytes returnData)[] returnData)']
   const zero = ethers.constants.AddressZero.toLowerCase()
   const max128 = ethers.BigNumber.from(2).pow(128).sub(1)
-  const state = { app: null, rpc: null, wallet: null, eip1193: null, walletSource: null, account: null, walletChain: null, pools: [], tokens: new Map(), prices: new Map(), selected: null, editing: null, positions: [], registryLoading: false, marketLoading: false, marketUpdatedAt: null, walletLoading: false, walletRestorePending: false, sending: false, events: false, reownUnsubscribe: null, spinnerTimer: null, spinnerIndex: 0, message: '', messageType: '', draft: {} }
+  const state = { app: null, rpc: null, wallet: null, eip1193: null, walletSource: null, account: null, walletChain: null, pools: [], tokens: new Map(), prices: new Map(), selected: null, editing: null, positions: [], registryLoading: false, marketLoading: false, marketUpdatedAt: null, walletLoading: false, walletRestorePending: false, sending: false, boundProviders: new WeakSet(), reownUnsubscribe: null, spinnerTimer: null, spinnerIndex: 0, message: '', messageType: '', draft: {} }
 
   const byId = function (id) { return document.getElementById(id) }
   const short = function (address) { return address ? address.slice(0, 6) + '…' + address.slice(-4) : '—' }
@@ -161,11 +161,15 @@ const Up33 = (function () {
     if (state.walletRestorePending) { state.walletRestorePending = false; await refreshWallet(false) }
   }
 
-  function bindEvents(injected) {
-    if (state.events || !injected || !injected.on) return
-    state.events = true
-    injected.on('accountsChanged', function () { refreshWallet(false).catch(fatal) })
-    injected.on('chainChanged', function () { refreshWallet(false).catch(fatal) })
+  function bindEvents(provider) {
+    if (!provider || typeof provider.on !== 'function' || state.boundProviders.has(provider)) return
+    state.boundProviders.add(provider)
+    const refresh = function () {
+      if (provider !== state.eip1193) return
+      refreshWallet(false).catch(fatal)
+    }
+    provider.on('accountsChanged', refresh)
+    provider.on('chainChanged', refresh)
   }
 
   async function adoptWallet (provider, accounts, source) {

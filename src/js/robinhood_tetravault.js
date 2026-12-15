@@ -96,7 +96,7 @@ const Tetra = (function () {
   const state = {
     app: null, loading: null, message: '', messageType: 'info',
     provider: null, signer: null, account: null,
-    vault: null, wallet: null, busy: false,
+    vault: null, wallet: null, busy: false, draft: {},
   }
 
   /* ── plumbing ─────────────────────────────────────────────────────── */
@@ -166,7 +166,10 @@ const Tetra = (function () {
   }
   function usd (n) { return isFinite(n) ? '$' + fmt(n, 0) : 'unpriced' }
   function price (n) { return isFinite(n) && n > 0 ? '$' + n.toPrecision(4) : 'unpriced' }
-  function when (ts) { return new Date(ts * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' }
+  function when (ts) {
+    if (!isFinite(ts) || ts <= 0 || ts > 8.64e12) return '—'
+    return new Date(ts * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
+  }
   function left (secs) {
     if (secs <= 0) return 'now'
     const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60)
@@ -275,18 +278,35 @@ const Tetra = (function () {
 
   /* ── wallet ───────────────────────────────────────────────────────── */
 
+  function onChainChanged () { location.reload() }
+  function isTargetChain (chainId) { return String(chainId || '').toLowerCase() === chain.id.toLowerCase() }
+  async function attachAccount (account) {
+    const web3 = new ethers.providers.Web3Provider(window.ethereum, 'any')
+    state.signer = web3.getSigner()
+    state.account = ethers.utils.getAddress(account)
+    window.ethereum.removeListener && window.ethereum.removeListener('accountsChanged', onAccounts)
+    window.ethereum.on && window.ethereum.on('accountsChanged', onAccounts)
+    window.ethereum.removeListener && window.ethereum.removeListener('chainChanged', onChainChanged)
+    window.ethereum.on && window.ethereum.on('chainChanged', onChainChanged)
+    await refreshWallet()
+  }
+  async function restoreWallet () {
+    if (!window.ethereum || typeof window.ethereum.request !== 'function') return
+    const accounts = await window.ethereum.request({ method: 'eth_accounts' })
+    if (!accounts || !accounts[0]) return
+    const current = await window.ethereum.request({ method: 'eth_chainId' })
+    if (!isTargetChain(current)) return
+    await attachAccount(accounts[0])
+  }
   async function connect () {
     if (!window.ethereum) throw new Error('No injected wallet found in this browser.')
     const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' })
+    if (!accounts || !accounts[0]) throw new Error('No wallet account authorized.')
     const current = await window.ethereum.request({ method: 'eth_chainId' })
-    if (current !== chain.id) await switchNetwork()
-    const web3 = new ethers.providers.Web3Provider(window.ethereum, 'any')
-    state.signer = web3.getSigner()
-    state.account = ethers.utils.getAddress(accounts[0])
-    window.ethereum.removeListener && window.ethereum.removeListener('accountsChanged', onAccounts)
-    window.ethereum.on && window.ethereum.on('accountsChanged', onAccounts)
-    window.ethereum.on && window.ethereum.on('chainChanged', function () { location.reload() })
-    await refreshWallet()
+    if (!isTargetChain(current)) await switchNetwork()
+    const after = await window.ethereum.request({ method: 'eth_chainId' })
+    if (!isTargetChain(after)) throw new Error('Switch wallet to ' + chain.name + '.')
+    await attachAccount(accounts[0])
   }
   function onAccounts (accounts) {
     state.account = accounts && accounts[0] ? ethers.utils.getAddress(accounts[0]) : null
@@ -297,7 +317,8 @@ const Tetra = (function () {
     try {
       await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: chain.id }] })
     } catch (err) {
-      if (!err || err.code !== 4902) throw err
+      const code = err && (err.code !== undefined ? err.code : err.data && err.data.originalError && err.data.originalError.code)
+      if (code !== 4902) throw err
       await window.ethereum.request({
         method: 'wallet_addEthereumChain',
         params: [{
@@ -322,45 +343,58 @@ const Tetra = (function () {
     if (parsed.lte(0)) throw new Error('Amount must be greater than zero.')
     return parsed
   }
-  async function guard (label, fn) {
-    if (state.busy) return
+  async function guard (label, preflightFn, sendFn) {
+    if (state.busy) return false
     state.busy = true
     try {
+      if (!window.ethereum || !state.signer) throw new Error('Connect wallet first.')
+      const current = await window.ethereum.request({ method: 'eth_chainId' })
+      if (!isTargetChain(current)) throw new Error('Switch wallet to ' + chain.name + '.')
+      setStatus('Simulating ' + label.toLowerCase() + '…', 'info')
+      if (preflightFn) await preflightFn()
       setStatus(label + '…', 'info')
-      const tx = await fn()
+      const tx = await sendFn()
       if (tx && tx.wait) { setStatus('Waiting for confirmation…', 'info'); await tx.wait() }
       setStatus(label + ' confirmed.', 'ok')
       await Promise.all([refreshVault(), refreshWallet()])
+      return true
     } catch (err) {
       setStatus((err && (err.data && err.data.message || err.reason || err.message)) || String(err), 'error')
+      return false
     } finally { state.busy = false; render() }
   }
   async function doStake () {
     const amount = amountField('tetra-stake-amount')
     const token = contract(addresses.tetra, ABI.erc20, true)
     if (!state.wallet || state.wallet.allowanceRaw.lt(amount)) {
-      await guard('Approving TETRA', function () { return token.approve(addresses.staking, ethers.constants.MaxUint256) })
-      if (state.messageType === 'error') return
+      const ok = await guard('Approving TETRA', function () { return token.callStatic.approve(addresses.staking, amount) }, function () { return token.approve(addresses.staking, amount) })
+      if (!ok) return
     }
-    await guard('Staking', function () { return contract(addresses.staking, ABI.staking, true).stake(amount) })
+    const staking = contract(addresses.staking, ABI.staking, true)
+    await guard('Staking', function () { return staking.callStatic.stake(amount) }, function () { return staking.stake(amount) })
   }
   async function doUnstake () {
     const amount = amountField('tetra-unstake-amount')
-    await guard('Requesting unstake', function () { return contract(addresses.staking, ABI.staking, true).requestUnstake(amount) })
+    const staking = contract(addresses.staking, ABI.staking, true)
+    await guard('Requesting unstake', function () { return staking.callStatic.requestUnstake(amount) }, function () { return staking.requestUnstake(amount) })
   }
   async function doWithdraw () {
-    await guard('Withdrawing', function () { return contract(addresses.staking, ABI.staking, true).withdraw() })
+    const staking = contract(addresses.staking, ABI.staking, true)
+    await guard('Withdrawing', function () { return staking.callStatic.withdraw() }, function () { return staking.withdraw() })
   }
   async function doClaim () {
-    await guard('Claiming', function () { return contract(addresses.staking, ABI.staking, true).claim() })
+    const staking = contract(addresses.staking, ABI.staking, true)
+    await guard('Claiming', function () { return staking.callStatic.claim() }, function () { return staking.claim() })
   }
   async function doAuto (on) {
-    await guard(on ? 'Turning auto-compound on' : 'Turning auto-compound off', function () { return contract(addresses.staking, ABI.staking, true).setAutoCompound(on) })
+    const staking = contract(addresses.staking, ABI.staking, true)
+    await guard(on ? 'Turning auto-compound on' : 'Turning auto-compound off', function () { return staking.callStatic.setAutoCompound(on) }, function () { return staking.setAutoCompound(on) })
   }
   async function doTick () {
     /* Permissionless: anyone may close a due epoch. It pays nothing to the
        caller beyond gas, and does nothing when the epoch is not due. */
-    await guard('Closing the epoch', function () { return contract(addresses.controller, ABI.controller, true).tick() })
+    const controller = contract(addresses.controller, ABI.controller, true)
+    await guard('Closing the epoch', function () { return controller.callStatic.tick() }, function () { return controller.tick() })
   }
 
   /* ── render ───────────────────────────────────────────────────────── */
@@ -377,10 +411,23 @@ const Tetra = (function () {
 
   function render () {
     if (!state.app) return
+    const active = document.activeElement
+    const focusId = active && state.app.contains(active) && active.id ? active.id : null
+    const selStart = focusId && typeof active.selectionStart === 'number' ? active.selectionStart : null
+    const selEnd = focusId && typeof active.selectionEnd === 'number' ? active.selectionEnd : null
     state.app.textContent = ''
     state.app.appendChild(renderStatus())
     state.app.appendChild(renderVault())
     state.app.appendChild(renderWalletSection())
+    if (focusId) {
+      const next = document.getElementById(focusId)
+      if (next && typeof next.focus === 'function') {
+        next.focus()
+        if (selStart !== null && selEnd !== null) {
+          try { next.setSelectionRange(selStart, selEnd) } catch (_) {}
+        }
+      }
+    }
   }
   function renderStatus () {
     const node = pre(state.message || '')
@@ -449,6 +496,8 @@ const Tetra = (function () {
   function input (id, label) {
     const l = e('label', { className: 'tetra-form-label', text: label })
     const i = e('input'); i.id = id; i.inputMode = 'decimal'; i.placeholder = '0.0'
+    i.value = state.draft[id] || ''
+    i.addEventListener('input', function () { state.draft[id] = i.value })
     l.appendChild(i); return l
   }
 
@@ -516,7 +565,7 @@ const Tetra = (function () {
     await refreshVault()
     setLoading(null)
     setStatus('Live from Robinhood Chain.', 'ok')
-    if (window.ethereum && window.ethereum.selectedAddress) await connect().catch(function () { /* stay read-only */ })
+    await restoreWallet().catch(function () { /* stay read-only */ })
     render()
     setInterval(function () {
       if (document.hidden) return

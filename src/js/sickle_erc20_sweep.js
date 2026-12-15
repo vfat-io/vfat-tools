@@ -1,4 +1,4 @@
-const { ethers } = require('ethers')
+import { ethers } from 'ethers'
 
 // ERC-20 sweeping for the Sickle recovery pages. The vfat API is only used to
 // suggest which tokens a Sickle may hold: every balance shown is read onchain,
@@ -75,7 +75,7 @@ export default function createErc20Sweep (options) {
   }
 
   function current () { return state.sickle && options.sickle() && state.sickle.toLowerCase() === options.sickle().toLowerCase() }
-  function manualTokens () { return Array.from(state.manual.get(state.sickle.toLowerCase()) || []) }
+  function manualTokens (sickle = state.sickle) { return Array.from(state.manual.get(String(sickle || '').toLowerCase()) || []) }
   function rememberManual (token) {
     const key = state.sickle.toLowerCase()
     if (!state.manual.has(key)) state.manual.set(key, new Set())
@@ -120,16 +120,19 @@ export default function createErc20Sweep (options) {
     state.tokens = []
     state.loading = true
     state.apiState = ''
-    let apiTokens = []
     try {
-      apiTokens = await fetchApiTokens(options.chainId, sickle)
-      state.apiState = apiTokens.length ? 'listed' : 'empty'
-    } catch (error) {
-      state.apiState = 'failed'
-    }
-    try {
+      let apiTokens = []
+      let nextApiState = 'empty'
+      try {
+        apiTokens = await fetchApiTokens(options.chainId, sickle)
+        nextApiState = apiTokens.length ? 'listed' : 'empty'
+      } catch (error) {
+        nextApiState = 'failed'
+      }
+      if (generation !== state.generation || !current()) return
+      state.apiState = nextApiState
       const seen = new Set()
-      const candidates = apiTokens.concat(manualTokens()).filter(function (token) {
+      const candidates = apiTokens.concat(manualTokens(sickle)).filter(function (token) {
         const key = token.toLowerCase()
         if (seen.has(key)) return false
         seen.add(key)

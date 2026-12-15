@@ -61,13 +61,12 @@ async function main() {
   const [_ramses_pools] = await App.ethcallProvider.all([RAMSES_GAUGE_MANAGER.getAllPools()])
   const ramses_pools = _ramses_pools.map(a => a.toLowerCase())
 
-  const pools_response = await $.ajax({url: 'https://api.vfat.io/v4/farms?chainId=999', type: 'GET'})
-  const vfat_pools = pools_response.map(d => d.pool.address.toLowerCase())
+  const vfat_pools = new Set(await $.ajax({url: 'https://api.vfat.io/v4/farms/pool-addresses?chainId=999', type: 'GET'}))
 
   let missing_pools = [], missingTokens = []
 
   for (const ramses_pool of ramses_pools) {
-    const is_in_list = vfat_pools.includes(ramses_pool)
+    const is_in_list = vfat_pools.has(ramses_pool)
     if (!is_in_list) {
       missing_pools.push(ramses_pool)
     }

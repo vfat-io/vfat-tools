@@ -77,7 +77,7 @@ const Ohmv = (function () {
   const state = {
     app: null, loading: null, message: '', messageType: 'info',
     provider: null, signer: null, account: null,
-    vault: null, wallet: null, busy: false,
+    vault: null, wallet: null, busy: false, draft: {},
   }
 
   /* ── plumbing ─────────────────────────────────────────────────────── */
@@ -157,8 +157,15 @@ const Ohmv = (function () {
     let ohmUsd = NaN
     try {
       const [a, b] = await Promise.all([contract(addresses.ohmEth, ABI.feed).latestRoundData(), contract(addresses.ethUsd, ABI.feed).latestRoundData()])
-      const v = toNum(a[1], 18) * toNum(b[1], 8)
-      if (isFinite(v) && v > 0) ohmUsd = v
+      const nowBn = ethers.BigNumber.from(Math.floor(Date.now() / 1000))
+      const freshFeed = function (round) {
+        return round && round[1] && round[1].gt(0) && round[3] && round[3].gt(0) &&
+          round[4] && round[4].gte(round[0]) && nowBn.sub(round[3]).lte(90000)
+      }
+      if (freshFeed(a) && freshFeed(b)) {
+        const v = toNum(a[1], 18) * toNum(b[1], 8)
+        if (isFinite(v) && v > 0) ohmUsd = v
+      }
     } catch (err) { /* stays NaN; the page renders OHM and says the price is unavailable */ }
 
     const ohmReserve = toNum(reserves[0], 9)
@@ -222,18 +229,35 @@ const Ohmv = (function () {
 
   /* ── wallet ───────────────────────────────────────────────────────── */
 
+  function onChainChanged () { location.reload() }
+  function isTargetChain (chainId) { return String(chainId || '').toLowerCase() === chain.id.toLowerCase() }
+  async function attachAccount (account) {
+    const web3 = new ethers.providers.Web3Provider(window.ethereum, 'any')
+    state.signer = web3.getSigner()
+    state.account = ethers.utils.getAddress(account)
+    window.ethereum.removeListener && window.ethereum.removeListener('accountsChanged', onAccounts)
+    window.ethereum.on && window.ethereum.on('accountsChanged', onAccounts)
+    window.ethereum.removeListener && window.ethereum.removeListener('chainChanged', onChainChanged)
+    window.ethereum.on && window.ethereum.on('chainChanged', onChainChanged)
+    await refreshWallet()
+  }
+  async function restoreWallet () {
+    if (!window.ethereum || typeof window.ethereum.request !== 'function') return
+    const accounts = await window.ethereum.request({ method: 'eth_accounts' })
+    if (!accounts || !accounts[0]) return
+    const current = await window.ethereum.request({ method: 'eth_chainId' })
+    if (!isTargetChain(current)) return
+    await attachAccount(accounts[0])
+  }
   async function connect () {
     if (!window.ethereum) throw new Error('No injected wallet found in this browser.')
     const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' })
+    if (!accounts || !accounts[0]) throw new Error('No wallet account authorized.')
     const current = await window.ethereum.request({ method: 'eth_chainId' })
-    if (current !== chain.id) await switchNetwork()
-    const web3 = new ethers.providers.Web3Provider(window.ethereum, 'any')
-    state.signer = web3.getSigner()
-    state.account = ethers.utils.getAddress(accounts[0])
-    window.ethereum.removeListener && window.ethereum.removeListener('accountsChanged', onAccounts)
-    window.ethereum.on && window.ethereum.on('accountsChanged', onAccounts)
-    window.ethereum.on && window.ethereum.on('chainChanged', function () { location.reload() })
-    await refreshWallet()
+    if (!isTargetChain(current)) await switchNetwork()
+    const after = await window.ethereum.request({ method: 'eth_chainId' })
+    if (!isTargetChain(after)) throw new Error('Switch wallet to ' + chain.name + '.')
+    await attachAccount(accounts[0])
   }
   function onAccounts (accounts) {
     state.account = accounts && accounts[0] ? ethers.utils.getAddress(accounts[0]) : null
@@ -245,7 +269,8 @@ const Ohmv = (function () {
       await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: chain.id }] })
     } catch (err) {
       /* 4902 cannot happen for mainnet; kept so a misconfigured wallet gets a clear prompt. */
-      if (err && err.code === 4902) {
+      const code = err && (err.code !== undefined ? err.code : err.data && err.data.originalError && err.data.originalError.code)
+      if (code === 4902) {
         await window.ethereum.request({
           method: 'wallet_addEthereumChain',
           params: [{
@@ -254,6 +279,7 @@ const Ohmv = (function () {
             nativeCurrency: chain.nativeCurrency,
           }],
         })
+        await window.ethereum.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: chain.id }] })
         return
       }
       throw err
@@ -272,42 +298,54 @@ const Ohmv = (function () {
     if (parsed.lte(0)) throw new Error('Amount must be greater than zero.')
     return parsed
   }
-  async function guard (label, fn) {
-    if (state.busy) return
+  async function guard (label, preflightFn, sendFn) {
+    if (state.busy) return false
     state.busy = true
     try {
+      if (!window.ethereum || !state.signer) throw new Error('Connect wallet first.')
+      const current = await window.ethereum.request({ method: 'eth_chainId' })
+      if (!isTargetChain(current)) throw new Error('Switch wallet to ' + chain.name + '.')
+      setStatus('Simulating ' + label.toLowerCase() + '…', 'info')
+      if (preflightFn) await preflightFn()
       setStatus(label + '…', 'info')
-      const tx = await fn()
+      const tx = await sendFn()
       if (tx && tx.wait) { setStatus('Waiting for confirmation…', 'info'); await tx.wait() }
       setStatus(label + ' confirmed.', 'ok')
       await Promise.all([refreshVault(), refreshWallet()])
+      return true
     } catch (err) {
       setStatus((err && (err.data && err.data.message || err.reason || err.message)) || String(err), 'error')
+      return false
     } finally { state.busy = false; render() }
   }
   async function doStake () {
     const amount = amountField('ohmv-stake-amount')
     const token = contract(addresses.ohmv, ABI.erc20, true)
     if (!state.wallet || state.wallet.allowanceRaw.lt(amount)) {
-      await guard('Approving OHMV', function () { return token.approve(addresses.staker, ethers.constants.MaxUint256) })
-      if (state.messageType === 'error') return
+      const ok = await guard('Approving OHMV', function () { return token.callStatic.approve(addresses.staker, amount) }, function () { return token.approve(addresses.staker, amount) })
+      if (!ok) return
     }
-    await guard('Staking', function () { return contract(addresses.staker, ABI.staker, true).stake(amount) })
+    const staker = contract(addresses.staker, ABI.staker, true)
+    await guard('Staking', function () { return staker.callStatic.stake(amount) }, function () { return staker.stake(amount) })
   }
   async function doUnstake () {
     const amount = amountField('ohmv-unstake-amount')
-    await guard('Unstaking', function () { return contract(addresses.staker, ABI.staker, true).unstake(amount) })
+    const staker = contract(addresses.staker, ABI.staker, true)
+    await guard('Unstaking', function () { return staker.callStatic.unstake(amount) }, function () { return staker.unstake(amount) })
   }
   async function doWithdraw () {
-    await guard('Withdrawing', function () { return contract(addresses.staker, ABI.staker, true).withdraw() })
+    const staker = contract(addresses.staker, ABI.staker, true)
+    await guard('Withdrawing', function () { return staker.callStatic.withdraw() }, function () { return staker.withdraw() })
   }
   async function doClaim () {
-    await guard('Claiming', function () { return contract(addresses.staker, ABI.staker, true).claim() })
+    const staker = contract(addresses.staker, ABI.staker, true)
+    await guard('Claiming', function () { return staker.callStatic.claim() }, function () { return staker.claim() })
   }
   async function doPoke () {
     /* Permissionless: anyone may settle a due epoch. It pays nothing to the
        caller beyond gas, and is only useful when an epoch is due. */
-    await guard('Poking the ratchet', function () { return contract(addresses.ratchet, ABI.ratchet, true).poke() })
+    const ratchet = contract(addresses.ratchet, ABI.ratchet, true)
+    await guard('Poking the ratchet', function () { return ratchet.callStatic.poke() }, function () { return ratchet.poke() })
   }
 
   /* ── render ───────────────────────────────────────────────────────── */
@@ -324,10 +362,23 @@ const Ohmv = (function () {
 
   function render () {
     if (!state.app) return
+    const active = document.activeElement
+    const focusId = active && state.app.contains(active) && active.id ? active.id : null
+    const selStart = focusId && typeof active.selectionStart === 'number' ? active.selectionStart : null
+    const selEnd = focusId && typeof active.selectionEnd === 'number' ? active.selectionEnd : null
     state.app.textContent = ''
     state.app.appendChild(renderStatus())
     state.app.appendChild(renderVault())
     state.app.appendChild(renderWalletSection())
+    if (focusId) {
+      const next = document.getElementById(focusId)
+      if (next && typeof next.focus === 'function') {
+        next.focus()
+        if (selStart !== null && selEnd !== null) {
+          try { next.setSelectionRange(selStart, selEnd) } catch (_) {}
+        }
+      }
+    }
   }
   function renderStatus () {
     const node = pre(state.message || '')
@@ -384,6 +435,8 @@ const Ohmv = (function () {
   function input (id, label) {
     const l = e('label', { className: 'ohmv-form-label', text: label })
     const i = e('input'); i.id = id; i.inputMode = 'decimal'; i.placeholder = '0.0'
+    i.value = state.draft[id] || ''
+    i.addEventListener('input', function () { state.draft[id] = i.value })
     l.appendChild(i); return l
   }
 
@@ -400,14 +453,18 @@ const Ohmv = (function () {
     const now = Math.floor(Date.now() / 1000)
     const locked = w.unlockAt > now
     const coolingLeft = w.cooling > 0 && w.coolingEnds > now
+    const fmtUtc = function (ts) {
+      if (!isFinite(ts) || ts <= 0 || ts > 8.64e12) return '—'
+      return new Date(ts * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
+    }
     node.appendChild(pre(table([
       ['OHMV in wallet', fmt(w.balance)],
       ['staked (earning)', fmt(w.active)],
       ['staked (pending)', fmt(w.pending)],
-      ['cooling down', fmt(w.cooling) + (w.cooling > 0 ? (coolingLeft ? ' (until ' + new Date(w.coolingEnds * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC)' : ' (ready to withdraw)') : '')],
+      ['cooling down', fmt(w.cooling) + (w.cooling > 0 ? (coolingLeft ? ' (until ' + fmtUtc(w.coolingEnds) + ')' : ' (ready to withdraw)') : '')],
       ['claimable now', fmt(w.claimable)],
       ['earned (incl. claimable)', fmt(w.earned)],
-      ['unstake lock', locked ? 'until ' + new Date(w.unlockAt * 1000).toISOString().replace('T', ' ').slice(0, 16) + ' UTC' : 'unlocked'],
+      ['unstake lock', locked ? 'until ' + fmtUtc(w.unlockAt) : 'unlocked'],
     ])))
 
     node.appendChild(input('ohmv-stake-amount', 'stake OHMV'))
@@ -444,7 +501,7 @@ const Ohmv = (function () {
     await refreshVault()
     setLoading(null)
     setStatus('Live from Ethereum mainnet.', 'ok')
-    if (window.ethereum && window.ethereum.selectedAddress) await connect().catch(function () { /* stay read-only */ })
+    await restoreWallet().catch(function () { /* stay read-only */ })
     render()
     setInterval(function () {
       if (document.hidden) return

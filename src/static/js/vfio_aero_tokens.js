@@ -1,10 +1,30 @@
 $(function () {
   main().catch(err => {
     console.error(err);
-    _print(`Error: ${err && err.message ? err.message : err}`);
+    _print(`Error: ${escapeHtml(err && err.message ? err.message : err)}`);
     hideLoading();
   });
 });
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[ch]));
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label || 'Request'} timed out`)), ms);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
 
 // Aero chains that use the new FactoryRegistry contracts (same addresses as src/js/aero.js).
 // Open the page with ?chain=<key> to scan one chain, otherwise every chain is scanned.
@@ -87,7 +107,7 @@ async function main() {
     : Object.keys(AERO_CHAINS);
 
   if (chainKeys.length == 0) {
-    _print(`Unknown chain "${chainParam}". Use one of: ${Object.keys(AERO_CHAINS).join(', ')}`);
+    _print(`Unknown chain "${escapeHtml(chainParam)}". Use one of: ${Object.keys(AERO_CHAINS).join(', ')}`);
     hideLoading();
     return;
   }
@@ -108,7 +128,7 @@ async function main() {
       await scanChain(chain, farms);
     } catch (err) {
       console.error(err);
-      _print(`Failed to scan ${chain.name}: ${err && err.message ? err.message : err}`);
+      _print(`Failed to scan ${escapeHtml(chain.name)}: ${escapeHtml(err && err.message ? err.message : err)}`);
     }
     _print(``);
   }
@@ -128,7 +148,11 @@ async function getEthcallProvider(chain) {
       ethcallProvider.multicall2 = multicall;
       ethcallProvider.multicall3 = multicall;
       // make sure the rpc answers before using it
-      await ethcallProvider.tryAll([new ethcall.Contract(chain.registry, REGISTRY_AERO_SCRIPT_ABI).leafVoter()]);
+      await withTimeout(
+        ethcallProvider.tryAll([new ethcall.Contract(chain.registry, REGISTRY_AERO_SCRIPT_ABI).leafVoter()]),
+        15000,
+        `RPC probe (${rpc})`
+      );
       return ethcallProvider;
     } catch (err) {
       lastError = err;
@@ -188,11 +212,7 @@ async function scanChain(chain, farms) {
 
   _print(`Active gauges ${gauges.length}`);
 
-  const response2 = await $.ajax({
-    url: `https://api.vfat.io/v4/chain-tokens?chainId=${chain.chainId}&pageSize=999`,
-    type: 'GET',
-  });
-  const vfat_io_tokens = response2.map(t => t.address.toLowerCase());
+  const vfat_io_tokens = await fetchAllChainTokenAddresses(chain.chainId);
 
   const poolCalls = [];
   for (const m of missing) {
@@ -217,7 +237,7 @@ async function scanChain(chain, farms) {
   _print(``);
   const v2_list = v2_missing.flatMap(m => printPool(m, 'LP', tokenInfo, vfat_io_tokens, chain.chainId));
   for (const v2 of remove_dublicates(v2_list, ob => ob.address.toLowerCase())) {
-    _print(v2);
+    _print(escapeHtml(JSON.stringify(v2, null, 2)));
   }
   _print(``);
 
@@ -226,8 +246,27 @@ async function scanChain(chain, farms) {
   _print(``);
   const cl_list = cl_missing.flatMap(m => printPool(m, 'CL', tokenInfo, vfat_io_tokens, chain.chainId));
   for (const cl of remove_dublicates(cl_list, ob => ob.address.toLowerCase())) {
-    _print(cl);
+    _print(escapeHtml(JSON.stringify(cl, null, 2)));
   }
+}
+
+async function fetchAllChainTokenAddresses(chainId) {
+  const pageSize = 999;
+  const maxPages = 50;
+  const tokens = new Set();
+  for (let page = 1; page <= maxPages; page++) {
+    const batch = await $.ajax({
+      url: `https://api.vfat.io/v4/chain-tokens?chainId=${chainId}&page=${page}&pageSize=${pageSize}`,
+      type: 'GET',
+    });
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    const prevSize = tokens.size;
+    for (const t of batch) {
+      if (t && t.address) tokens.add(t.address.toLowerCase());
+    }
+    if (batch.length < pageSize || tokens.size === prevSize) break;
+  }
+  return Array.from(tokens);
 }
 
 async function getTokenInfo(ethcallProvider, addresses) {
@@ -257,15 +296,15 @@ function printPool(m, label, tokenInfo, vfat_io_tokens, chainId) {
   const t0 = tokenInfo[(m.token0 || '').toLowerCase()] || {};
   const t1 = tokenInfo[(m.token1 || '').toLowerCase()] || {};
 
-  _print(`${t0.symbol}/${t1.symbol} ${m.poolType}`);
-  _print(`GAUGE ADDRESS - ${m.gauge}`);
-  _print(`${label} TOKEN ADDRESS - ${m.pool}`);
-  _print(`TOKEN 0 ADDRESS  - ${m.token0}`);
-  _print(`TOKEN 0 SYMBOL  - ${t0.symbol}`);
-  _print(`TOKEN 0 DECIMALS  - ${t0.decimals}`);
-  _print(`TOKEN 1 ADDRESS  - ${m.token1}`);
-  _print(`TOKEN 1 SYMBOL  - ${t1.symbol}`);
-  _print(`TOKEN 1 DECIMALS  - ${t1.decimals}`);
+  _print(`${escapeHtml(t0.symbol)}/${escapeHtml(t1.symbol)} ${escapeHtml(m.poolType)}`);
+  _print(`GAUGE ADDRESS - ${escapeHtml(m.gauge)}`);
+  _print(`${escapeHtml(label)} TOKEN ADDRESS - ${escapeHtml(m.pool)}`);
+  _print(`TOKEN 0 ADDRESS  - ${escapeHtml(m.token0)}`);
+  _print(`TOKEN 0 SYMBOL  - ${escapeHtml(t0.symbol)}`);
+  _print(`TOKEN 0 DECIMALS  - ${escapeHtml(t0.decimals)}`);
+  _print(`TOKEN 1 ADDRESS  - ${escapeHtml(m.token1)}`);
+  _print(`TOKEN 1 SYMBOL  - ${escapeHtml(t1.symbol)}`);
+  _print(`TOKEN 1 DECIMALS  - ${escapeHtml(t1.decimals)}`);
   _print(``);
 
   const missingTokens = [];

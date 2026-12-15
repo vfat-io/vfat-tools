@@ -66,7 +66,7 @@ const RamsesPage = (function () {
   const state = {
     rpc: null, pools: [], tokens: new Map(), tokenPending: new Set(), prices: new Map(), confidence: new Map(),
     head: null, feeFrom: null, feeSeconds: 60 * 60, feeHours: 1, feesReady: false, showZero: false,
-    eip1193: null, account: null, walletChain: null, walletSource: null, boundProvider: null, reownUnsubscribe: null,
+    eip1193: null, account: null, walletChain: null, walletSource: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
     action: null, actionInfo: null, v3Positions: [], sending: false, status: '', spinner: null, warmPromise: null
   }
   const byId = id => document.getElementById(id)
@@ -450,9 +450,16 @@ const RamsesPage = (function () {
   async function refreshAfterAction () { const dialog = byId('ramses-action-dialog'); if (dialog && dialog.open) dialog.close(); state.action = null; state.actionInfo = null; await Promise.all([hydratePools(true, true), loadV3Positions()]); await loadFeeLogs() }
 
   function bindProvider (provider) {
-    if (!provider || state.boundProvider === provider || !provider.on) return; state.boundProvider = provider
-    provider.on('accountsChanged', function (accounts) { adopt(provider, accounts || [], state.walletChain, state.walletSource).catch(error => setStatus(errText(error), 'error')) })
-    provider.on('chainChanged', function (chainId) { adopt(provider, state.account ? [state.account] : [], chainId, state.walletSource).catch(error => setStatus(errText(error), 'error')) })
+    if (!provider || typeof provider.on !== 'function' || state.boundProviders.has(provider)) return
+    state.boundProviders.add(provider)
+    provider.on('accountsChanged', function (accounts) {
+      if (provider !== state.eip1193) return
+      adopt(provider, accounts || [], state.walletChain, state.walletSource).catch(error => setStatus(errText(error), 'error'))
+    })
+    provider.on('chainChanged', function (chainId) {
+      if (provider !== state.eip1193) return
+      adopt(provider, state.account ? [state.account] : [], chainId, state.walletSource).catch(error => setStatus(errText(error), 'error'))
+    })
   }
 
   async function adopt (provider, accounts, chainId, source) {

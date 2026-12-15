@@ -141,7 +141,7 @@ module.exports = (env = {}) => {
         utils: globals.Dir.utils,
         static: globals.Dir.static,
         images: globals.Dir.images,
-        videos: globals.Dir.images,
+        videos: globals.Dir.videos,
         vendor: globals.Dir.vendor,
         views: globals.Dir.views,
         pages: globals.Dir.pages,

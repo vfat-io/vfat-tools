@@ -12,7 +12,8 @@ const dirsToHash = [
 ]
 
 const patternsToSkip = [
-  /\.lazy\./
+  /\.lazy\./,
+  /\.map$/
 ]
 
 const hashedFilename = /^(.*)\.([a-f0-9]{20,32})(\.[^.]+)$/

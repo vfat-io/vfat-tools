@@ -57,13 +57,6 @@ const rawNetworks = [
     blockExplorers: [{ name: 'BscScan', url: 'https://bscscan.com' }]
   },
   {
-    id: 66,
-    name: 'OKExChain',
-    nativeCurrency: { name: 'OKT', symbol: 'OKT', decimals: 18 },
-    rpcUrls: ['https://exchainrpc.okex.org'],
-    blockExplorers: [{ name: 'OKLink', url: 'https://www.oklink.com/okexchain' }]
-  },
-  {
     id: 70,
     name: 'Hoo Smart Chain',
     nativeCurrency: { name: 'HOO', symbol: 'HOO', decimals: 18 },
@@ -132,6 +125,13 @@ const rawNetworks = [
     nativeCurrency: { name: 'S', symbol: 'S', decimals: 18 },
     rpcUrls: ['https://rpc.soniclabs.com'],
     blockExplorers: [{ name: 'Sonic Explorer', url: 'https://explorer.soniclabs.com' }]
+  },
+  {
+    id: 148,
+    name: 'ShimmerEVM',
+    nativeCurrency: { name: 'Shimmer', symbol: 'SMR', decimals: 18 },
+    rpcUrls: ['https://json-rpc.evm.shimmer.network'],
+    blockExplorers: [{ name: 'Shimmer Explorer', url: 'https://explorer.evm.shimmer.network' }]
   },
   {
     id: 169,
@@ -274,7 +274,7 @@ const rawNetworks = [
     blockExplorers: [{ name: 'DogeChain Explorer', url: 'https://explorer.dogechain.dog' }]
   },
   {
-    id: 2008,
+    id: 2001,
     name: 'Milkomeda C1',
     nativeCurrency: { name: 'mADA', symbol: 'mADA', decimals: 18 },
     rpcUrls: ['https://rpc-mainnet-cardano-evm.c1.milkomeda.com'],
@@ -330,7 +330,7 @@ const rawNetworks = [
     blockExplorers: [{ name: 'Arc Chain explorer', url: 'https://explorer.arc.io' }]
   },
   {
-    id: 5553,
+    id: 1559,
     name: 'Tenet',
     nativeCurrency: { name: 'TENET', symbol: 'TENET', decimals: 18 },
     rpcUrls: ['https://rpc.tenet.org'],
@@ -384,13 +384,6 @@ const rawNetworks = [
     nativeCurrency: { name: 'ETHW', symbol: 'ETHW', decimals: 18 },
     rpcUrls: ['https://mainnet.ethereumpow.org'],
     blockExplorers: [{ name: 'ETHW Explorer', url: 'https://www.oklink.com/ethw' }]
-  },
-  {
-    id: 31103,
-    name: 'Soneium',
-    nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 },
-    rpcUrls: ['https://rpc.soneium.org'],
-    blockExplorers: [{ name: 'Soneium Explorer', url: 'https://explorer.soneium.org' }]
   },
   {
     id: 34443,
@@ -456,7 +449,7 @@ const rawNetworks = [
     blockExplorers: [{ name: 'BlastScan', url: 'https://blastscan.io' }]
   },
   {
-    id: 166598,
+    id: 530,
     name: 'Function X',
     nativeCurrency: { name: 'FX', symbol: 'FX', decimals: 18 },
     rpcUrls: ['https://fx-json-web3.functionx.io:8545'],
@@ -512,7 +505,7 @@ const rawNetworks = [
     blockExplorers: [{ name: 'Harmony Explorer', url: 'https://explorer.harmony.one' }]
   },
   {
-    id: 3347855,
+    id: 53935,
     name: 'DFK Chain',
     nativeCurrency: { name: 'JEWEL', symbol: 'JEWEL', decimals: 18 },
     rpcUrls: ['https://subnets.avax.network/defi-kingdoms/dfk-chain/rpc'],
@@ -650,24 +643,6 @@ export const createAppKitInstance = () => {
     throw error;
   }
 };
-
-// Do not instantiate AppKit at module load. It can trigger connector probing
-// before the user asks to connect a wallet.
-export const appKit = null;
-
-export const store = {
-  accountState: {},
-  networkState: {},
-  appKitState: {},
-  themeState: { themeMode: 'light', themeVariables: {} },
-  events: [],
-  walletInfo: {},
-  eip155Provider: null
-}
-
-export const updateStore = (key, value) => {
-  store[key] = value
-}
 
 // Legacy NETWORKS configuration for backwards compatibility
 export const NETWORKS = {
@@ -1445,7 +1420,7 @@ export const NETWORKS = {
       "https://mainnet.aurora.dev"
     ],
     "blockExplorerUrls": [
-      "https://evmexplorer.velas.com"
+      "https://aurorascan.dev"
     ],
   },
   BOBA: {
@@ -1570,21 +1545,6 @@ export const NETWORKS = {
     "blockExplorerUrls": [
       "https://scan.thundercore.com/",
       "https://viewblock.io/thundercore"
-    ],
-  },
-  OKEX: {
-    "chainId": "0x42",
-    "chainName": "OKExChain Mainnet",
-    "nativeCurrency": {
-      "name": "okexchain",
-      "symbol": "OKT",
-      "decimals": 18
-    },
-    "rpcUrls": [
-      "https://exchainrpc.okex.org"
-    ],
-    "blockExplorerUrls": [
-      "https://www.oklink.com/okexchain"
     ],
   },
   KCC: {

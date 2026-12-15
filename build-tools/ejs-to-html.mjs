@@ -50,11 +50,7 @@ function transformer({
   const filenamePlain = filename.split('.ejs')[0]
   const newFilePath = resolve(destinationPath, `${filenamePlain}.html`)
 
-  fs.writeFile(newFilePath, html, (writeFileError) => {
-    if (writeFileError) {
-      throw Error(writeFileError)
-    }
-  })
+  fs.writeFileSync(newFilePath, html, 'utf-8')
 }
 
 // transform only the pages, not the partials

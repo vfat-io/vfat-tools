@@ -61,13 +61,12 @@ async function main() {
   const [_etherex_pools] = await App.ethcallProvider.all([ETHEREX_GAUGE_MANAGER.getAllPools()])
   const etherex_pools = _etherex_pools.map(a => a.toLowerCase())
 
-  const pools_response = await $.ajax({url: 'https://api.vfat.io/v4/farms?chainId=59144', type: 'GET'})
-  const vfat_pools = pools_response.map(d => d.pool.address.toLowerCase())
+  const vfat_pools = new Set(await $.ajax({url: 'https://api.vfat.io/v4/farms/pool-addresses?chainId=59144', type: 'GET'}))
 
   let missing_pools = [], missingTokens = []
 
   for (const etherex_pool of etherex_pools) {
-    const is_in_list = vfat_pools.includes(etherex_pool)
+    const is_in_list = vfat_pools.has(etherex_pool)
     if (!is_in_list) {
       missing_pools.push(etherex_pool)
     }

@@ -1,7 +1,7 @@
 const {resolve} = require('path')
 
 // Use the following variables in src/views and src/js. They are made available in
-// build-tools/ejs-to-html.js in the 'transformer' function and in webpcak.config.js
+// build-tools/ejs-to-html.mjs in the 'transformer' function and in webpack.config.js
 
 module.exports.PP = ''
 module.exports.DEV_PATH = __dirname

@@ -1,5 +1,6 @@
 /* Uniswap v3 on Arc: listed pools, wallet and custom pools, fee logs, pool-graph prices, RPC, and EIP-1193. */
 const { ethers } = require('ethers')
+import { formatEstimatedAmount } from './estimated_amount.mjs'
 
 document.addEventListener('DOMContentLoaded', function () { UniswapPage.start().catch(UniswapPage.fatal) })
 
@@ -80,7 +81,7 @@ const UniswapPage = (function () {
   const state = {
     pools: [], poolMap: new Map(), tokens: new Map(), prices: new Map(), confidence: new Map(),
     head: null, feeFrom: null, feeSeconds: 3600, feesReady: false, showZero: false,
-    eip1193: null, account: null, walletChain: null, boundProvider: null, reownUnsubscribe: null,
+    eip1193: null, account: null, walletChain: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
     action: null, actionInfo: null, positions: [], sending: false, status: '', spinner: null, active: 0, waiting: [], generation: 0
   }
   const byId = id => document.getElementById(id)
@@ -97,11 +98,15 @@ const UniswapPage = (function () {
   const priceText = value => { if (!Number.isFinite(value) || value <= 0) return '—'; if (value >= 1e15) return '∞'; if (value >= 1e6) return compact(value); return String(Number(value.toPrecision(5))) }
   const amountNum = (value, decimals) => { try { const number = Number(ethers.utils.formatUnits(value, decimals)); return Number.isFinite(number) ? number : NaN } catch (_) { return NaN } }
   const formatAmount = (value, decimals) => { try { const parts = ethers.utils.formatUnits(value, decimals).split('.'); const tail = (parts[1] || '').slice(0, 5).replace(/0+$/, ''); return tail ? parts[0] + '.' + tail : parts[0] } catch (_) { return '—' } }
-  const floatAmount = (raw, decimals) => { if (!Number.isFinite(raw) || raw <= 0 || decimals === null) return ''; const value = raw / (10 ** decimals); return String(Number(value.toPrecision(8))) }
-  const bigFloor = value => ethers.BigNumber.from(BigInt(Math.floor(Math.max(0, value))).toString())
+  function floatAmount (raw, decimals) {
+    if (!Number.isFinite(raw) || raw <= 0 || decimals === null) return ''
+    const text = formatEstimatedAmount(raw / (10 ** decimals), Math.min(decimals, 18))
+    return text === '0' ? '' : text
+  }
+  const bigFloor = value => { if (!Number.isFinite(value) || value <= 0) return ethers.constants.Zero; return ethers.BigNumber.from(BigInt(Math.floor(value)).toString()) }
   const e = (tag, options) => { const node = document.createElement(tag); const o = options || {}; if (o.text !== undefined) node.textContent = o.text; if (o.className) node.className = o.className; if (o.id) node.id = o.id; if (o.type) node.type = o.type; if (o.disabled) node.disabled = true; return node }
   const append = (parent, ...children) => { children.forEach(child => parent.appendChild(child)); return parent }
-  const button = (label, fn, disabled) => { const node = e('button', { type: 'button', text: '[ ' + label + ' ]', className: 'arcuni-action', disabled: disabled || state.sending }); node.addEventListener('click', function () { Promise.resolve(fn()).catch(error => setStatus(errText(error), 'error')) }); return node }
+  const button = (label, fn, disabled) => { const node = e('button', { type: 'button', text: '[ ' + label + ' ]', className: 'arcuni-action', disabled: disabled || state.sending }); node.addEventListener('click', function () { Promise.resolve().then(fn).catch(error => setStatus(errText(error), 'error')) }); return node }
   /* Arc's own RPC first; the rest are public fallbacks for when it is unreachable. ?rpc=<url> overrides them. */
   const officialRpc = 'https://rpc.mainnet.arc.io'
   const rpcEndpoints = (function () {
@@ -140,9 +145,9 @@ const UniswapPage = (function () {
         const controller = new window.AbortController(); const timer = window.setTimeout(function () { controller.abort() }, timeout || 25000)
         try {
           let response
-          try { response = await window.fetch(currentRpc(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: controller.signal }) } catch (error) { if (error && error.name !== 'AbortError') error.transport = true; throw error }
+          try { response = await window.fetch(currentRpc(), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: controller.signal }) } catch (error) { if (error) error.transport = true; throw error }
           const text = await response.text(); let body = null; try { body = JSON.parse(text) } catch (_) {}
-          if (response.status === 429 || body && body.error && (body.error.code === -32005 || /rate limit/i.test(body.error.message || ''))) { limitedRate = true; throw new Error('RPC busy.') }
+          if (response.status === 429 || body && body.error && (body.error.code === -32005 || /rate limit/i.test(body.error.message || ''))) { limitedRate = true; const error = new Error('RPC busy.'); error.transport = rpcEndpoints.length > 1; throw error }
           if (!response.ok || !body) throw unreachableError()
           if (body.error) { const error = new Error(body.error.message || 'RPC error.'); error.rpc = true; error.data = body.error.data; throw error }
           return body.result
@@ -167,7 +172,7 @@ const UniswapPage = (function () {
         const result = multicall.decodeFunctionResult('aggregate3', raw)[0]
         return result.map((item, index) => item.success ? decode(group[index], item.returnData) : group[index].fallback)
       } catch (error) {
-        if (!error.rpc) return group.map(call => call.fallback)
+        if (!error.rpc) throw error
         if (group.length > 8) { const middle = Math.ceil(group.length / 2); const halves = await Promise.all([execute(group.slice(0, middle)), execute(group.slice(middle))]); return halves[0].concat(halves[1]) }
         return limited(group, 2, async function (call, index) { try { return decode(call, await rpc('eth_call', [{ to: call.target, data: encoded[index].callData }, 'latest'])) } catch (_) { return call.fallback } })
       }
@@ -243,7 +248,12 @@ const UniswapPage = (function () {
     if (!list.length) return
     const calls = []; list.forEach(value => calls.push({ target: value, iface: erc20, method: 'symbol', fallback: null }, { target: value, iface: erc20, method: 'decimals', fallback: null }))
     const results = await batch(calls)
-    list.forEach(function (value, index) { const raw = results[index * 2]; const symbol = raw === null ? short(value) : String(raw).replace(/[\r\n\t]/g, ' ').slice(0, 18); const decimals = results[index * 2 + 1]; state.tokens.set(value, { address: ethers.utils.getAddress(value), symbol, decimals: decimals === null ? null : Number(decimals) }) })
+    list.forEach(function (value, index) {
+      const raw = results[index * 2]; const decimals = results[index * 2 + 1]
+      if (decimals === null) return
+      const symbol = raw === null ? short(value) : String(raw).replace(/[\r\n\t]/g, ' ').slice(0, 18)
+      state.tokens.set(value, { address: ethers.utils.getAddress(value), symbol, decimals: Number(decimals) })
+    })
   }
 
   async function hydratePools (pools) {
@@ -425,7 +435,8 @@ const UniswapPage = (function () {
     const toTick = shown => { const raw = inverted(pool) ? 1 / shown : shown; return Math.log(raw / (10 ** (token(pool.token0).decimals - token(pool.token1).decimals))) / Math.log(1.0001) }
     const ticks = [toTick(a), toTick(b)]; const s = pool.tickSpacing
     let low = Math.floor(Math.min(...ticks) / s) * s; let high = Math.ceil(Math.max(...ticks) / s) * s
-    low = Math.max(low, Math.ceil(minTick / s) * s); high = Math.min(high, Math.floor(maxTick / s) * s); if (low >= high) high = low + s
+    const minValid = Math.ceil(minTick / s) * s; const maxValid = Math.floor(maxTick / s) * s
+    low = Math.min(Math.max(low, minValid), maxValid - s); high = Math.min(Math.max(high, low + s), maxValid)
     return [low, high]
   }
 
@@ -590,9 +601,16 @@ const UniswapPage = (function () {
   }
 
   function bindProvider (provider) {
-    if (!provider || state.boundProvider === provider || !provider.on) return; state.boundProvider = provider
-    provider.on('accountsChanged', function (accounts) { adopt(provider, accounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error')) })
-    provider.on('chainChanged', function (chainId) { adopt(provider, state.account ? [state.account] : [], chainId).catch(error => setStatus(errText(error), 'error')) })
+    if (!provider || typeof provider.on !== 'function' || state.boundProviders.has(provider)) return
+    state.boundProviders.add(provider)
+    provider.on('accountsChanged', function (accounts) {
+      if (provider !== state.eip1193) return
+      adopt(provider, accounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error'))
+    })
+    provider.on('chainChanged', function (chainId) {
+      if (provider !== state.eip1193) return
+      adopt(provider, state.account ? [state.account] : [], chainId).catch(error => setStatus(errText(error), 'error'))
+    })
   }
 
   async function adopt (provider, accounts, chainId) {
@@ -653,6 +671,7 @@ const UniswapPage = (function () {
     byId('arcuni-refresh').addEventListener('click', function () { load().catch(fatal) })
     byId('arcuni-custom-add').addEventListener('click', function () { addCustomPool().catch(error => setStatus(errText(error), 'error')) })
     byId('arcuni-custom-pool').addEventListener('keydown', function (event) { if (event.key === 'Enter') addCustomPool().catch(error => setStatus(errText(error), 'error')) })
+    const dialog = byId('arcuni-action-dialog'); if (dialog) dialog.addEventListener('close', function () { if (!state.sending) { state.action = null; state.actionInfo = null } })
   }
 
   async function start () {

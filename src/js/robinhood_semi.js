@@ -253,8 +253,14 @@ const Semi = (function () {
   function bindEvents (provider) {
     if (!provider || !provider.on || state.eventProvider === provider) return
     unbindEvents()
-    const accounts = function (next) { refreshWallet(next).catch(fatal) }
-    const network = function () { refreshWallet().catch(fatal) }
+    const accounts = function (next) {
+      if (provider !== state.eip1193) return
+      refreshWallet(next).catch(fatal)
+    }
+    const network = function () {
+      if (provider !== state.eip1193) return
+      refreshWallet().catch(fatal)
+    }
     provider.on('accountsChanged', accounts)
     provider.on('chainChanged', network)
     state.eventProvider = provider

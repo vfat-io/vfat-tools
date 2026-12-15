@@ -57,7 +57,7 @@ const MorphoPage = (function () {
   const erc20Interface = new ethers.utils.Interface(erc20Abi)
   const vaultInterface = new ethers.utils.Interface(vaultAbi)
   const state = {
-    rpc: null, eip1193: null, wallet: null, account: null, walletChain: null, eventsBound: false,
+    rpc: null, eip1193: null, wallet: null, account: null, walletChain: null, boundProviders: new WeakSet(),
     markets: [], vaults: [], tokens: new Map(), showZeroRates: false, loading: false, status: '', statusType: '',
     action: null, actionInfo: null, sending: false, latestBlock: null,
     discovery: { marketEvents: 0, actionableMarkets: 0, zeroAddressMarkets: 0, vaults: 0 },
@@ -621,14 +621,26 @@ const MorphoPage = (function () {
   }
 
   function bindWalletEvents (provider) {
-    if (state.eventsBound || !provider || typeof provider.on !== 'function') return
-    state.eventsBound = true
-    provider.on('accountsChanged', function () { restoreInjectedWallet().catch(fatal) })
-    provider.on('chainChanged', function () { restoreInjectedWallet().catch(fatal) })
+    if (!provider || typeof provider.on !== 'function' || state.boundProviders.has(provider)) return
+    state.boundProviders.add(provider)
+    provider.on('accountsChanged', function (accounts) {
+      if (provider !== state.eip1193) return
+      adoptWallet(provider, accounts || [], state.walletChain).catch(function (error) { setStatus(errText(error), 'error') })
+    })
+    provider.on('chainChanged', function (nextChain) {
+      if (provider !== state.eip1193) return
+      adoptWallet(provider, state.account ? [state.account] : [], nextChain).catch(function (error) { setStatus(errText(error), 'error') })
+    })
   }
   async function adoptWallet (provider, accounts, walletChain) {
-    if (!provider || !accounts || !accounts[0]) return false
-    state.eip1193 = provider; state.wallet = new ethers.providers.Web3Provider(provider, 'any'); state.account = ethers.utils.getAddress(accounts[0]); state.walletChain = walletChain || await provider.request({ method: 'eth_chainId' }); bindWalletEvents(provider)
+    state.eip1193 = provider
+    state.wallet = provider ? new ethers.providers.Web3Provider(provider, 'any') : null
+    state.account = accounts && accounts[0] ? ethers.utils.getAddress(accounts[0]) : null
+    const nextChain = walletChain || (provider ? await provider.request({ method: 'eth_chainId' }).catch(function () { return state.walletChain }) : null)
+    if (provider !== state.eip1193) return false
+    state.walletChain = nextChain
+    bindWalletEvents(provider)
+    if (!state.account) { render(); return false }
     await hydrateWallet(); render(); return true
   }
   async function restoreInjectedWallet () {
@@ -667,7 +679,14 @@ const MorphoPage = (function () {
     byId('morpho-refresh').addEventListener('click', function () { refreshAll().catch(function (error) { setStatus(errText(error), 'error') }) })
   }
   async function refreshAll () {
-    state.latestBlock = await rpcRead('Reading latest Robinhood block', function () { return state.rpc.getBlockNumber() }); setLoading('Refreshing Morpho state...'); await hydrateMarkets(); await hydrateVaults(); await hydrateWallet(); setLoading(); render(); setStatus('Refreshed ' + state.markets.length + ' markets · ' + state.vaults.length + ' Vault V2.', 'success')
+    setLoading('Refreshing Morpho state...')
+    try {
+      state.latestBlock = await rpcRead('Reading latest Robinhood block', function () { return state.rpc.getBlockNumber() })
+      await hydrateMarkets(); await hydrateVaults(); await hydrateWallet()
+      setStatus('Refreshed ' + state.markets.length + ' markets · ' + state.vaults.length + ' Vault V2.', 'success')
+    } finally {
+      setLoading(); render()
+    }
   }
   async function start () {
     state.rpc = new ethers.providers.StaticJsonRpcProvider(chain.rpc, { chainId: chain.number, name: 'robinhood' }); bindPageEvents(); render(); const passiveWallet = restoreInjectedWallet()

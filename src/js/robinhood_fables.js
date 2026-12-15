@@ -56,7 +56,7 @@ const FablesPage = (function () {
     rpc: null, pools: [], tokens: new Map(), prices: new Map(), confidence: new Map(),
     poolManager: null, head: null, headTime: null, feeFrom: null, feeSeconds: feeWindowSeconds,
     positions: [], showZero: false,
-    eip1193: null, account: null, walletChain: null, boundProvider: null, reownUnsubscribe: null,
+    eip1193: null, account: null, walletChain: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
     action: null, sending: false, status: '', spinner: null
   }
   const byId = id => document.getElementById(id)
@@ -575,10 +575,16 @@ const FablesPage = (function () {
   }
 
   function bindProvider (provider) {
-    if (!provider || state.boundProvider === provider || !provider.on) return
-    state.boundProvider = provider
-    provider.on('accountsChanged', function (accounts) { adopt(provider, accounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error')) })
-    provider.on('chainChanged', function (chainId) { adopt(provider, state.account ? [state.account] : [], chainId).catch(error => setStatus(errText(error), 'error')) })
+    if (!provider || typeof provider.on !== 'function' || state.boundProviders.has(provider)) return
+    state.boundProviders.add(provider)
+    provider.on('accountsChanged', function (accounts) {
+      if (provider !== state.eip1193) return
+      adopt(provider, accounts || [], state.walletChain).catch(error => setStatus(errText(error), 'error'))
+    })
+    provider.on('chainChanged', function (chainId) {
+      if (provider !== state.eip1193) return
+      adopt(provider, state.account ? [state.account] : [], chainId).catch(error => setStatus(errText(error), 'error'))
+    })
   }
 
   async function adopt (provider, accounts, chainId) {

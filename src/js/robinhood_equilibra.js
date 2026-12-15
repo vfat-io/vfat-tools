@@ -79,7 +79,7 @@ const EquilibraPage = (function () {
   const state = {
     rpc: null, pools: [], tokens: new Map(), prices: new Map(), confidence: new Map(),
     head: null, now: null, protocolFee: null, showZero: false,
-    eip1193: null, account: null, walletChain: null, walletSource: null, boundProvider: null, reownUnsubscribe: null,
+    eip1193: null, account: null, walletChain: null, walletSource: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
     action: null, actionInfo: null, positions: [], sending: false, status: '', spinner: null
   }
 
@@ -601,9 +601,16 @@ const EquilibraPage = (function () {
   }
 
   function bindProvider (provider) {
-    if (!provider || state.boundProvider === provider || !provider.on) return; state.boundProvider = provider
-    provider.on('accountsChanged', function (accounts) { adopt(provider, accounts || [], state.walletChain, state.walletSource).catch(error => setStatus(errText(error), 'error')) })
-    provider.on('chainChanged', function (chainId) { adopt(provider, state.account ? [state.account] : [], chainId, state.walletSource).catch(error => setStatus(errText(error), 'error')) })
+    if (!provider || typeof provider.on !== 'function' || state.boundProviders.has(provider)) return
+    state.boundProviders.add(provider)
+    provider.on('accountsChanged', function (accounts) {
+      if (provider !== state.eip1193) return
+      adopt(provider, accounts || [], state.walletChain, state.walletSource).catch(error => setStatus(errText(error), 'error'))
+    })
+    provider.on('chainChanged', function (chainId) {
+      if (provider !== state.eip1193) return
+      adopt(provider, state.account ? [state.account] : [], chainId, state.walletSource).catch(error => setStatus(errText(error), 'error'))
+    })
   }
 
   async function adopt (provider, accounts, chainId, source) {

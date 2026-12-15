@@ -94,7 +94,8 @@ AsciiTable.alignLeft = function(str, len, pad) {
 
   var strLen = str.length
   if (str.includes("href")) {
-    strLen = str.match(/<a href.*?>(.*)<\/a>/i)[1].length
+    var m = str.match(/<a\b[^>]*\bhref[^>]*>(.*)<\/a>/i)
+    if (m) strLen = m[1].length
   }
 
   var alen = len + 1 - strLen
@@ -144,7 +145,8 @@ AsciiTable.alignRight = function(str, len, pad) {
 
   let strLen = str.length
   if (str.includes("href")) {
-    strLen = str.match(/<a href.*?>(.*)<\/a>/i)[1].length
+    var m = str.match(/<a\b[^>]*\bhref[^>]*>(.*)<\/a>/i)
+    if (m) strLen = m[1].length
   }
 
   var alen = len + 1 - strLen
@@ -172,7 +174,8 @@ AsciiTable.alignAuto = function(str, len, pad) {
 
   var strLen = str.length
   if (str.includes("href")) {
-    strLen = str.match(/<a href.*?>(.*)<\/a>/i)[1].length
+    var m = str.match(/<a\b[^>]*\bhref[^>]*>(.*)<\/a>/i)
+    if (m) strLen = m[1].length
   }
 
   if (strLen < len) {

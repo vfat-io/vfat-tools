@@ -66,7 +66,7 @@ const StonkPressPage = (function () {
   ]
 
   const state = {
-    rpc: null, eip1193: null, account: null, walletChain: null, walletSource: null, boundProvider: null, reownUnsubscribe: null,
+    rpc: null, eip1193: null, account: null, walletChain: null, walletSource: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
     headTime: null, pools: [], tokens: new Map(), prices: new Map(), lpUsd: new Map(), liquidPayBps: null, showZero: false,
     action: null, actionInfo: null, sending: false, status: '', spinner: null
   }
@@ -277,7 +277,7 @@ const StonkPressPage = (function () {
     node.textContent = lines.join('\n')
   }
 
-  const button = (label, fn, disabled) => { const node = e('button', { type: 'button', text: '[ ' + label + ' ]', className: 'stonk-action', disabled: disabled || state.sending }); node.addEventListener('click', () => fn().catch(error => setStatus(errText(error), 'error'))); return node }
+  const button = (label, fn, disabled) => { const node = e('button', { type: 'button', text: '[ ' + label + ' ]', className: 'stonk-action', disabled: disabled || state.sending }); node.addEventListener('click', () => Promise.resolve().then(fn).catch(error => setStatus(errText(error), 'error'))); return node }
   function addHeader (table, labels) { const row = table.insertRow(); labels.forEach(label => row.appendChild(e('th', { text: label }))) }
   function addCell (row, text, className) { row.appendChild(e('td', { text, className })) }
   function nameCell (title, line) { const cell = e('td'); cell.appendChild(e('span', { text: title, className: 'stonk-name' })); if (line) cell.appendChild(e('span', { text: line, className: 'stonk-sub' })); return cell }
@@ -437,10 +437,16 @@ const StonkPressPage = (function () {
   }
 
   function bindProvider (provider) {
-    if (!provider || state.boundProvider === provider || !provider.on) return
-    state.boundProvider = provider
-    provider.on('accountsChanged', function (accounts) { adopt(provider, accounts || [], state.walletChain, state.walletSource).catch(error => setStatus(errText(error), 'error')) })
-    provider.on('chainChanged', function (chainId) { adopt(provider, state.account ? [state.account] : [], chainId, state.walletSource).catch(error => setStatus(errText(error), 'error')) })
+    if (!provider || typeof provider.on !== 'function' || state.boundProviders.has(provider)) return
+    state.boundProviders.add(provider)
+    provider.on('accountsChanged', function (accounts) {
+      if (provider !== state.eip1193) return
+      adopt(provider, accounts || [], state.walletChain, state.walletSource).catch(error => setStatus(errText(error), 'error'))
+    })
+    provider.on('chainChanged', function (chainId) {
+      if (provider !== state.eip1193) return
+      adopt(provider, state.account ? [state.account] : [], chainId, state.walletSource).catch(error => setStatus(errText(error), 'error'))
+    })
   }
 
   async function adopt (provider, accounts, chainId, source, withWallet) {
@@ -490,8 +496,12 @@ const StonkPressPage = (function () {
 
   async function refreshAll () {
     loading('Reading StonkPress farms…')
-    await discover(); await loadTokens(); await loadPrices(); applyRates()
-    await hydrateWallet(); loading(); render()
+    try {
+      await discover(); await loadTokens(); await loadPrices(); applyRates()
+      await hydrateWallet()
+    } finally {
+      loading(); render()
+    }
   }
 
   function bind () {

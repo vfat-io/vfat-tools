@@ -16,18 +16,18 @@ function fileTransformer({
   sourcePath,
   destinationPath
 }) {
+  if (!filename.endsWith('.css')) {
+    return
+  }
+
   const filePath = resolve(sourcePath, filename)
   const minified = new CleanCss({
     rebase: false
   }).minify([filePath])
 
-  fs.writeFile(resolve(destinationPath, filename), minified.styles, (writeFileError) => {
-    if (writeFileError) {
-      throw Error(writeFileError)
-    }
+  fs.writeFileSync(resolve(destinationPath, filename), minified.styles, 'utf-8')
 
-    const efficiency = Math.round(Number(minified.stats.efficiency) * 100)
+  const efficiency = Math.round(Number(minified.stats.efficiency) * 100)
 
-    console.log('\x1b[1m%s\x1b[0m', `${efficiency}%`, `smaller: ${filePath}`)
-  })
+  console.log('\x1b[1m%s\x1b[0m', `${efficiency}%`, `smaller: ${filePath}`)
 }

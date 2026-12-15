@@ -76,6 +76,7 @@ import createErc20Sweep from './sickle_erc20_sweep'
     warnings: [],
     loading: false,
     sending: false,
+    generation: 0,
     status: '',
     statusKind: ''
   }
@@ -258,11 +259,12 @@ import createErc20Sweep from './sickle_erc20_sweep'
       return first.concat(second)
     }
   }
-  async function readEnumerablePositions () {
+  async function readEnumerablePositions (generation, sickle) {
     setLoading('Reading supported NFT managers…')
     const balanceResults = await aggregate(managers.map(function (manager) {
-      return { target: manager.address, data: managerInterface.encodeFunctionData('balanceOf', [state.sickle]) }
+      return { target: manager.address, data: managerInterface.encodeFunctionData('balanceOf', [sickle]) }
     }))
+    if (generation !== state.generation) return
     const positionCalls = []
     managers.forEach(function (manager, managerIndex) {
       const result = balanceResults[managerIndex]
@@ -279,12 +281,13 @@ import createErc20Sweep from './sickle_erc20_sweep'
         positionCalls.push({
           manager,
           target: manager.address,
-          data: managerInterface.encodeFunctionData('tokenOfOwnerByIndex', [state.sickle, index])
+          data: managerInterface.encodeFunctionData('tokenOfOwnerByIndex', [sickle, index])
         })
       }
     })
     setLoading(positionCalls.length ? 'Reading ' + positionCalls.length + ' enumerable NFT' + (positionCalls.length === 1 ? '…' : 's…') : 'Reading Uniswap-V4 history…')
     const positionResults = await aggregate(positionCalls)
+    if (generation !== state.generation) return
     positionResults.forEach(function (result, index) {
       if (!result.success) {
         warn(positionCalls[index].manager.name + ' NFT read failed.')
@@ -298,20 +301,23 @@ import createErc20Sweep from './sickle_erc20_sweep'
   }
 
   /* The v4 PositionManager is not enumerable: walk incoming Transfer logs back from the head until every NFT the Sickle holds is found. */
-  async function readUniswapV4Positions () {
-    const balanceData = managerInterface.encodeFunctionData('balanceOf', [state.sickle])
+  async function readUniswapV4Positions (generation, sickle) {
+    const balanceData = managerInterface.encodeFunctionData('balanceOf', [sickle])
     const balance = managerInterface.decodeFunctionResult('balanceOf', await rpcCall({ to: uniswapV4.address, data: balanceData }))[0]
+    if (generation !== state.generation) return
     if (balance.isZero()) return
     if (balance.gt(maxPositions)) { warn('Uniswap-V4: more than ' + maxPositions + ' NFTs.'); return }
     const wanted = balance.toNumber()
-    const filter = { address: uniswapV4.address, topics: [transfer721Topic, null, topicAddress(state.sickle)] }
+    const filter = { address: uniswapV4.address, topics: [transfer721Topic, null, topicAddress(sickle)] }
     const checked = new Set()
     const owned = []
     let toBlock = await rpcBlockNumber()
     while (owned.length < wanted && toBlock >= uniswapV4.deployBlock) {
+      if (generation !== state.generation) return
       const fromBlock = Math.max(uniswapV4.deployBlock, toBlock - logBlockSpan + 1)
       setLoading('Reading Uniswap-V4 NFTs ' + owned.length + '/' + wanted + '…')
       const logs = await getLogRange(filter, fromBlock, toBlock, 0)
+      if (generation !== state.generation) return
       const ids = logs.map(function (log) { return log.topics && log.topics[3] ? ethers.BigNumber.from(log.topics[3]).toString() : null })
         .filter(function (id) { return id !== null && !checked.has(id) })
       const unique = Array.from(new Set(ids))
@@ -320,21 +326,25 @@ import createErc20Sweep from './sickle_erc20_sweep'
         const results = await aggregate(unique.map(function (id) {
           return { target: uniswapV4.address, data: managerInterface.encodeFunctionData('ownerOf', [id]) }
         }))
+        if (generation !== state.generation) return
         results.forEach(function (result, index) {
           if (!result.success) return
           const owner = managerInterface.decodeFunctionResult('ownerOf', result.returnData)[0]
-          if (sameAddress(owner, state.sickle)) owned.push(unique[index])
+          if (sameAddress(owner, sickle)) owned.push(unique[index])
         })
       }
       toBlock = fromBlock - 1
     }
+    if (generation !== state.generation) return
     owned.forEach(function (id) { state.positions.push({ manager: uniswapV4, id }) })
   }
 
   async function refreshWallet () {
+    const generation = ++state.generation
     if (!state.account || !correctChain()) {
       state.sickle = ''
       state.positions = []
+      setLoading()
       render()
       return
     }
@@ -348,25 +358,32 @@ import createErc20Sweep from './sickle_erc20_sweep'
     try {
       const factoryData = factoryInterface.encodeFunctionData('sickles', [state.account])
       const response = await rpcCall({ to: addresses.factory, data: factoryData })
-      state.sickle = factoryInterface.decodeFunctionResult('sickles', response)[0]
-      if (isZero(state.sickle)) { state.sickle = ''; return }
+      if (generation !== state.generation) return
+      const sickle = factoryInterface.decodeFunctionResult('sickles', response)[0]
+      state.sickle = sickle
+      if (isZero(sickle)) { state.sickle = ''; return }
 
-      erc20Read = erc20.load(state.sickle).catch(function (error) { warn('ERC-20 balance read failed: ' + errText(error)) })
-      await readEnumerablePositions()
+      erc20Read = erc20.load(sickle).catch(function (error) { if (generation === state.generation) warn('ERC-20 balance read failed: ' + errText(error)) })
+      await readEnumerablePositions(generation, sickle)
+      if (generation !== state.generation) return
       try {
-        await readUniswapV4Positions()
+        await readUniswapV4Positions(generation, sickle)
       } catch (error) {
-        warn('Uniswap-V4 discovery failed: ' + errText(error))
+        if (generation === state.generation) warn('Uniswap-V4 discovery failed: ' + errText(error))
       }
       await erc20Read
+      if (generation !== state.generation) return
       if (state.warnings.length) setStatus(state.warnings.join(' '), 'error')
     } catch (error) {
+      if (generation !== state.generation) return
       state.positions = []
       setStatus('Read failed: ' + errText(error), 'error')
     } finally {
       await erc20Read
-      setLoading()
-      render()
+      if (generation === state.generation) {
+        setLoading()
+        render()
+      }
     }
   }
 
@@ -461,7 +478,8 @@ import createErc20Sweep from './sickle_erc20_sweep'
     try {
       await state.wallet.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: chain.id }] })
     } catch (error) {
-      if (error.code !== 4902) throw error
+      const code = error && (error.code !== undefined ? error.code : error.data && error.data.originalError && error.data.originalError.code)
+      if (code !== 4902) throw error
       await state.wallet.request({
         method: 'wallet_addEthereumChain',
         params: [{
@@ -478,13 +496,25 @@ import createErc20Sweep from './sickle_erc20_sweep'
     if (correctChain()) await refreshWallet()
   }
 
+  async function waitReceipt (hash) {
+    const started = Date.now()
+    while (Date.now() - started < 180000) {
+      try {
+        const receipt = await retryRpc(function (provider) { return provider.getTransactionReceipt(hash) })
+        if (receipt) return receipt
+      } catch (_) {}
+      await wait(1500)
+    }
+    throw new Error('Transaction confirmation timed out: ' + hash)
+  }
+
   async function sendPreflighted (transaction, pendingMessage) {
     await state.wallet.request({ method: 'eth_call', params: [transaction, 'latest'] })
     setLoading('Waiting for wallet confirmation…')
     const hash = await state.wallet.request({ method: 'eth_sendTransaction', params: [transaction] })
     setLoading('Waiting for transaction…')
-    const receipt = await state.rpc.waitForTransaction(hash)
-    if (!receipt || receipt.status !== 1) throw new Error('Transaction failed.')
+    const receipt = await waitReceipt(hash)
+    if (!receipt || Number(receipt.status) !== 1) throw new Error('Transaction failed.')
     setStatus(pendingMessage + ': ' + hash.slice(0, 10) + '…', 'success')
     await refreshWallet()
   }
