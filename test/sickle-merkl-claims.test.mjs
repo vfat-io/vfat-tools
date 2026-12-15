@@ -63,8 +63,8 @@ test('without pending Merkl rewards every action builds exactly the calldata it 
       const notices = []
       const data = await build(world, name, { onNotice: m => notices.push(m) })
       assert.equal(encodeFunctionData(data), BASELINE[name].hex, `${name} (${label}) differs from the baseline`)
-      // Only a failed lookup is worth telling the user about.
-      assert.equal(notices.length, label === 'proxy answers 502' || label === 'claimed() reverts' ? 1 : 0, `${name} (${label}) notices: ${notices}`)
+      // A failed lookup (proxy down, route missing, claimed() reverting) is the console's business: no rewards are known to be left out.
+      assert.equal(notices.length, 0, `${name} (${label}) notices: ${notices}`)
     }
   }
 })
@@ -90,13 +90,13 @@ test('a pending Merkl reward moves the farm to the distributor and claims it wit
 
     const harvest = simpleHarvestOf(data)
     const [claim] = decodeAbiParameters(MERKL_TUPLE, harvest.extraData)
-    const outside = name === 'compound' // the zap-in only takes pool tokens: ARB is not claimed there
-    assert.deepEqual(claim.claimTokens.map(t => t.toLowerCase()), outside ? [WETH] : [ARB, WETH], `${name} claim tokens (lower-cased)`)
-    assert.deepEqual(claim.amounts, outside ? [3n * E18] : [5n * E18, 3n * E18], `${name} cumulative amounts`)
-    assert.deepEqual(claim.proofs, outside ? [[PROOF_B]] : [[PROOF], [PROOF_B]])
+    // Compound too: its zap-in swaps ARB (outside the pool) into the pool tokens.
+    assert.deepEqual(claim.claimTokens.map(t => t.toLowerCase()), [ARB, WETH], `${name} claim tokens (lower-cased)`)
+    assert.deepEqual(claim.amounts, [5n * E18, 3n * E18], `${name} cumulative amounts`)
+    assert.deepEqual(claim.proofs, [[PROOF], [PROOF_B]])
     assert.equal(claim.feeClaimExtraData, '0x')
     // A Merkl token already in the pool adds nothing to rewardTokens; the other follows the pool tokens.
-    assert.deepEqual(harvest.rewardTokens, outside ? [WETH, USDC] : [WETH, USDC, ARB], `${name} rewardTokens`)
+    assert.deepEqual(harvest.rewardTokens, [WETH, USDC, ARB], `${name} rewardTokens`)
   }
 })
 
@@ -142,10 +142,52 @@ test('a position with pending Merkl rewards but no fees is still claimed, compou
   assert.ok(compounded.args[1].zap.swaps[0].amountIn > 1n * E18 && compounded.args[1].zap.swaps[0].amountIn < 3n * E18)
 })
 
-test('compound leaves out Merkl rewards that are not pool tokens and says nothing else changes', async () => {
+test('compound swaps a Merkl reward that is not a pool token into the pool tokens, split by what the range needs', async () => {
   mock.method(console, 'warn', () => {})
   const data = await build(withMerkl(createWorld()), 'compound')
-  assert.equal(encodeFunctionData(data), BASELINE.compound.hex)
+  const swaps = data.args[1].zap.swaps.filter(s => s.tokenIn === ARB)
+  // 3 ARB pending less the 0.9% harvest fee, all of it swapped, into both tokens of an in-range position
+  assert.deepEqual(swaps.map(s => s.tokenOut).sort(), [USDC, WETH].sort())
+  const spent = swaps.reduce((sum, s) => sum + s.amountIn, 0n)
+  assert.ok(spent >= 3n * E18 * 991n / 1000n - 1n && spent <= 3n * E18 * 991n / 1000n, `ARB swapped ${spent}`)
+  assert.equal(positionOf(data).farm.stakingContract, MERKL_DISTRIBUTOR)
+  assert.ok(data.args[3].includes(ARB))
+
+  // A reward too small to route is still claimed and swept, just not added; any other failure drops the claim (with a notice).
+  const failWith = error => {
+    const world = withMerkl(createWorld())
+    const prev = world.fetchStub
+    world.fetchStub = async (url, init) => String(url).includes('tokenIn=' + ARB) ? new Response(JSON.stringify({ error }), { status: 502 }) : prev(url, init)
+    return world
+  }
+  for (const error of ['No swap route', 'Swap quote failed: Swap build failed (output amount is too small to process)']) {
+    const notices = []
+    const kept = await build(failWith(error), 'compound', { onNotice: m => notices.push(m) })
+    assert.equal(positionOf(kept).farm.stakingContract, MERKL_DISTRIBUTOR, error)
+    assert.equal(kept.args[1].zap.swaps.filter(s => s.tokenIn === ARB).length, 0)
+    assert.ok(kept.args[3].includes(ARB))
+    assert.deepEqual(notices, [])
+  }
+  const notices = []
+  const bare = await build(failWith('Swap service is busy, please try again'), 'compound', { onNotice: m => notices.push(m) })
+  assert.equal(encodeFunctionData(bare), BASELINE.compound.hex)
+  assert.equal(notices.length, 1)
+})
+
+test('a Merkl claim too small to swap is kept in kind by swapped harvests, as the quote API does', async () => {
+  mock.method(console, 'warn', () => {})
+  const world = withMerkl(createWorld())
+  const prev = world.fetchStub
+  world.fetchStub = async (url, init) => String(url).includes('tokenIn=' + ARB) ? new Response(JSON.stringify({ error: 'Swap build failed (output amount is too small to process)' }), { status: 502 }) : prev(url, init)
+  const notices = []
+  for (const name of ['claim-usdc', 'claim-native', 'exit-usdc']) {
+    const data = await build(world, name, { onNotice: m => notices.push(m) })
+    assert.equal(positionOf(data).farm.stakingContract, MERKL_DISTRIBUTOR, `${name} keeps the claim`)
+    const harvest = data.args[1].harvest ? data.args[1] : data.args[1]
+    assert.ok(harvest.outputTokens.includes(ARB) && harvest.sweepTokens.includes(ARB), `${name} ARB kept in kind`)
+    assert.equal(harvest.swaps.filter(s => s.tokenIn === ARB).length, 0)
+  }
+  assert.deepEqual(notices, [])
 })
 
 test('a stale Merkl proof is dropped when the simulation reverts, and the action goes ahead without it', async () => {
@@ -156,11 +198,6 @@ test('a stale Merkl proof is dropped when the simulation reverts, and the action
     world.state.txReverts = (to, data) => data.includes(PROOF.slice(2))
     const notices = []
     const data = await build(world, name, { onNotice: m => notices.push(m) })
-    // compound never carries ARB's proof: its WETH claim is the one that is not stale.
-    if (name === 'compound') {
-      assert.equal(positionOf(data).farm.stakingContract, MERKL_DISTRIBUTOR)
-      continue
-    }
     assert.equal(encodeFunctionData(data), BASELINE[name].hex, `${name} without Merkl`)
     assert.equal(notices.length, 1, `${name} notices`)
     assert.match(notices[0], /Merkl/)
@@ -189,4 +226,21 @@ test('a revert that is not Merkl\'s keeps the claim; a build that fails because 
   const claim = await build(w3, 'claim-usdc', { onNotice: m => notices.push(m) })
   assert.equal(encodeFunctionData(claim), BASELINE['claim-usdc'].hex)
   assert.equal(notices.length, 1)
+})
+
+test('a compound whose simulation reverts is retried with smaller swaps, and not returned when nothing works', async () => {
+  mock.method(console, 'warn', () => {})
+  mock.method(console, 'log', () => {})
+  const world = createWorld()
+  // (the client retries a reverting call, so the first calldata is what reverts)
+  const seen = []
+  world.state.txReverts = (to, data) => { if (!seen.length) seen.push(data); return data === seen[0] }
+  const data = await build(world, 'compound')
+  assert.notEqual(encodeFunctionData(data), seen[0], 'rebuilt')
+  const reference = await build(createWorld(), 'compound')
+  assert.ok(data.args[1].zap.swaps[0].amountIn < reference.args[1].zap.swaps[0].amountIn, 'smaller swap')
+
+  const never = createWorld()
+  never.state.txReverts = () => true
+  await assert.rejects(build(never, 'compound'), /simulation failed at every swap size/)
 })

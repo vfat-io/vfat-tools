@@ -13,6 +13,7 @@ export const KYBER_ROUTER = '0x6131b5fae19ea4f9d964eac0408e4408b66337b5'
 export const WETH = '0x82af49447d8a07e3bd95bd0d56f35241523fbab1'
 export const USDC = '0xaf88d065e77c8cc2239327c5edb3a432268e5831'
 export const ARB = '0x912ce59144191c1204e64559fe8253a0e49e6548'
+export const CAKE = '0x1b896893dfc86bb67cf57767298b9073d2c1ba2c'
 export const POOL = '0x00000000000000000000000000000000000000a1'
 export const SICKLE = '0x00000000000000000000000000000000000000b2'
 export const WALLET = '0x00000000000000000000000000000000000000c3'
@@ -30,6 +31,7 @@ const MARKET = {
   [NATIVE]: { usd: 3000, decimals: 18 },
   [USDC]: { usd: 1, decimals: 6 },
   [ARB]: { usd: 0.5, decimals: 18 },
+  [CAKE]: { usd: 1.3, decimals: 18 },
 }
 
 const abi = [
