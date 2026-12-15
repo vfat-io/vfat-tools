@@ -23,8 +23,9 @@ const MAX_UINT128 = (1n << 128n) - 1n
 // The quote API skips swapping harvest claims worth less than this (MIN_HARVEST_SWAP_VALUE_USD).
 const MIN_HARVEST_SWAP_VALUE_USD = 0.1
 
-// Swap inputs are taken 0.1% below the position's amounts, so the swaps can't overspend.
-const WITHDRAW_MARGIN_PER_MILLE = 999n
+// The slippage on a withdrawal's minimums when the action has none of its own: FarmStrategyRouteBuilderV5.removeLiquidity's
+// default of 0.5%. Exit-to-underlying, rebalance and move use it whatever slippage the user chose for their swaps.
+const DEFAULT_REMOVAL_SLIPPAGE_BPS = 50
 
 // Fee the strategy charges on harvested fees that are compounded or swept (harvestFee 0.9%), in 1/10000.
 const HARVEST_FEE_BP = 90n
@@ -357,14 +358,17 @@ export async function buildExitToUnderlying({ chainId, poolData, nftId, provider
     outputTokens: feeTokens,
     sweepTokens: feeTokens,
   }
+  // The quote API's exit-nft-to-underlying passes no slippage: each token's minimum is the amount less the default 0.5%.
+  const { sqrtPriceX96 } = await poolPrice(ctx)
+  const { minimums } = planRemoval(positionAmounts(sqrtPriceX96, ctx.tickLower, ctx.tickUpper, ctx.liquidity))
   const withdrawParams = {
     zap: {
       removeLiquidityParams: {
         nft: ctx.nftManager,
         tokenId: ctx.tokenId,
         liquidity: ctx.liquidity,
-        amount0Min: 0n,
-        amount1Min: 0n,
+        amount0Min: minimums[0],
+        amount1Min: minimums[1],
         amount0Max: MAX_UINT128,
         amount1Max: MAX_UINT128,
         extraData: '0x',
@@ -511,20 +515,20 @@ export async function buildRebalance({ chainId, poolData, nftId, provider, minPr
   const feeTokens = transferable(ctx, ctx.tokens.filter((_, i) => fees[i] > 0n))
   const harvestParams = { harvest: simpleHarvest(ctx), swaps: [], outputTokens: feeTokens, sweepTokens: feeTokens }
 
-  // What the withdrawal returns (with the usual 0.1% margin for an in-range position), less the rebalance fee.
+  // The quote API's rebalance passes no slippage to the removal: each token's minimum is the amount less the default 0.5%.
+  // Only that minimum enters the zap (less the rebalance fee, charged on it); the rest stays with the Sickle.
   const base = positionAmounts(state.sqrtPriceX96, ctx.tickLower, ctx.tickUpper, ctx.liquidity)
-  const inRange = base[0] !== 0n && base[1] !== 0n
-  const amounts = base.map(amount => inRange ? amount * WITHDRAW_MARGIN_PER_MILLE / 1000n : amount)
+  const { minimums } = planRemoval(base)
   const rebalanceFee = rebalanceFeeBp(state.fee)
-  const withdrawOut = amounts.map(amount => amount - amount * rebalanceFee / 10000n)
+  const withdrawOut = minimums.map(amount => amount - amount * rebalanceFee / 10000n)
   const withdraw = {
     zap: {
       removeLiquidityParams: {
         nft: ctx.nftManager,
         tokenId: ctx.tokenId,
         liquidity: ctx.liquidity,
-        amount0Min: 0n,
-        amount1Min: 0n,
+        amount0Min: minimums[0],
+        amount1Min: minimums[1],
         amount0Max: MAX_UINT128,
         amount1Max: MAX_UINT128,
         extraData: '0x',
@@ -623,11 +627,8 @@ async function planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleB
   const sickle = await holder(ctx)
   const wrappedOut = wrapped(ctx, out)
   const base = positionAmounts(sqrtPriceX96, ctx.tickLower, ctx.tickUpper, ctx.liquidity)
-  const inRange = base[0] !== 0n && base[1] !== 0n
-  const amounts = base.map(amount => {
-    const scaled = swapInputScaleBps === undefined ? amount : amount * BigInt(swapInputScaleBps) / 10000n
-    return swapInputScaleBps !== undefined || inRange ? scaled * WITHDRAW_MARGIN_PER_MILLE / 1000n : amount
-  })
+  // Each token's minimum (amount0Min/amount1Min) is what the swap spends; the rest of the removal stays unswapped.
+  const { minimums: amounts } = planRemoval(base, { slippageBps, swapInputScaleBps })
 
   const routes = (await Promise.all(ctx.tokens.map((token, i) =>
     sameToken(ctx, token, wrappedOut) || amounts[i] <= 0n
@@ -651,8 +652,8 @@ async function planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleB
           nft: ctx.nftManager,
           tokenId: ctx.tokenId,
           liquidity: ctx.liquidity,
-          amount0Min: 0n,
-          amount1Min: 0n,
+          amount0Min: amounts[0],
+          amount1Min: amounts[1],
           amount0Max: MAX_UINT128,
           amount1Max: MAX_UINT128,
           extraData: '0x',
@@ -1033,6 +1034,26 @@ function minAddAmounts(basis, sqrtPriceX96, slippageBps, addSlippagePct) {
   }
   const totalValue = value0 + value1
   return [value0, value1].map((value, i) => applySlippagePct(afterSlippage[i], Math.min(100, addSlippagePct * totalValue / value)))
+}
+
+/**
+ * The least a withdrawal must return of one token (nftWithdrawalMinimum, NftWithdrawalSwapProtection.ts): applySlippage,
+ * floored as the quote API computes it from the slippage in percent (10000 - bps for whole bps).
+ */
+export function nftWithdrawalMinimum(amount, slippageBps) {
+  return amount * BigInt(Math.floor(10000 - (slippageBps / 100) * 100)) / 10000n
+}
+
+/**
+ * Plan the removal of a position's liquidity (planLiquidityRemoval). `base` is what the position holds at the pool price.
+ * A retry (`swapInputScaleBps`) first scales the amounts down (protectedNftWithdrawalSwapAmounts). The minimum of each
+ * token (amount0Min/amount1Min) is that scaled amount less the slippage; the swap spends exactly the minimum, and
+ * what the removal returns above it stays unswapped.
+ * @returns {{ minimums: bigint[], residuals: bigint[] }} residuals: base minus the minimum, per token
+ */
+export function planRemoval(base, { slippageBps = DEFAULT_REMOVAL_SLIPPAGE_BPS, swapInputScaleBps } = {}) {
+  const minimums = base.map(amount => nftWithdrawalMinimum(swapInputScaleBps === undefined ? amount : amount * BigInt(swapInputScaleBps) / 10000n, slippageBps))
+  return { minimums, residuals: base.map((amount, i) => amount - minimums[i]) }
 }
 
 function applySlippagePct(amount, pct) {

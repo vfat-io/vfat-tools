@@ -18,6 +18,8 @@ import {
   planZapIn,
   planHarvest,
   readNftSettings,
+  nftWithdrawalMinimum,
+  planRemoval,
 } from '../src/js/sickle/builder.js'
 import { quoteSwap } from '../src/js/sickle/swap.js'
 import { isNftStrategyWhitelisted, clearWhitelistCache } from '../src/js/sickle/whitelist.js'
@@ -901,4 +903,24 @@ test('isNftStrategyWhitelisted reads the SickleRegistry once per chain and fails
   // unknown chain: nothing to check
   assert.equal(await isNftStrategyWhitelisted(999999, provider(no)), true)
   clearWhitelistCache()
+})
+
+test('nftWithdrawalMinimum and planRemoval mirror the quote API (applySlippage, default 0.5%, scaled retries)', () => {
+  assert.equal(nftWithdrawalMinimum(1_000_000n, 50), 995_000n)
+  assert.equal(nftWithdrawalMinimum(1_000_000n, 30), 997_000n)
+  assert.equal(nftWithdrawalMinimum(0n, 50), 0n)
+
+  // No slippage of its own (exit to underlying, rebalance, move): the default 0.5% on each token
+  const plain = planRemoval([2_000_000n, 0n])
+  assert.deepEqual(plain.minimums, [1_990_000n, 0n])
+  assert.deepEqual(plain.residuals, [10_000n, 0n])
+
+  // An out-of-range position gets a minimum too (nothing is spent at the exact amount any more)
+  assert.equal(planRemoval([0n, 777n], { slippageBps: 100 }).minimums[1], 769n)
+
+  // A retry scales the amounts first, then applies the slippage; the residual is taken from the unscaled amount
+  const retry = planRemoval([1_000_000n, 500_000n], { slippageBps: 50, swapInputScaleBps: 9700 })
+  assert.deepEqual(retry.minimums, [965_150n, 482_575n])
+  assert.deepEqual(retry.residuals, [34_850n, 17_425n])
+  assert.equal(planRemoval([1_000_000n, 500_000n], { slippageBps: 50, swapInputScaleBps: 9000 }).minimums[0], 895_500n)
 })
