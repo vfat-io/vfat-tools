@@ -224,6 +224,7 @@ async function main() {
         const stakeTokenTicker = stakeToken.symbol0 + '-' + stakeToken.symbol1;
         return {
           stakingAddress,
+          poolAddress,
           stakeTokenTicker,
           has_sickle_account,
           nftId
@@ -339,7 +340,11 @@ async function main() {
       }
       _print(`<a target="_blank" href="https://sonicscan.org/address/${info.stakingAddress}#code">Sonic Scan</a>`);
       if(info.has_sickle_account){
-        _print_link(`Withdraw NFT ID: ${info.nftId}`, sickle_nft_manager_unstake)
+        // The page's strategy contract (NFT_FARM_STRATEGY_ADDRESS) is no longer whitelisted in the SickleRegistry, so its Withdraw reverts:
+        // where the local builder supports the position, it goes through that.
+        const heldPoolData = { stakingAddress: info.poolAddress, poolAddress: info.poolAddress, nftManagerAddress: NFT_TOKEN_ADDRESS }
+        const builtLocally = !!window.SickleLocal?.canBuildLocally(146, heldPoolData)
+        _print_link(`Withdraw NFT ID: ${info.nftId}`, builtLocally ? () => window.SickleLocal.withdraw.withdrawNft(heldPoolData, info.nftId) : sickle_nft_manager_unstake)
       }
       _print("");
     }else{
@@ -367,9 +372,12 @@ async function main() {
       };
       // The quote API's claims (?api=true) pay xSHADOW as SHADOW at 50% (see loadClSynthetixPoolInfo)
       const rewardLabel = `${info.apiPaidRewards.map(r => `${fmt(r.amount)} ${r.symbol}`).join(' + ')} ≈ $${formatMoney(info.apiPendingRewardsUsd)}`;
+      // The page's strategy contracts (NFT_FARM_STRATEGY_ADDRESS, FARM_STRATEGY_ADDRESS) are no longer whitelisted in the SickleRegistry, so
+      // their Withdraw and Claim transactions revert: where the local builder supports the position, those two go through it.
+      const builtLocally = !!window.SickleLocal?.canBuildLocally(146, poolData)
       if(info.has_sickle_account){
         _print(`Nft ID: ${info.nftId} (${fmt(info.amount0)} ${info.token0Symbol} + ${fmt(info.amount1)} ${info.token1Symbol})`)
-        _print_link(`Withdraw NFT ID: ${info.nftId}`, sickle_unstake)
+        _print_link(`Withdraw NFT ID: ${info.nftId}`, builtLocally ? () => window.SickleLocal.withdraw.withdrawNft(poolData, info.nftId) : sickle_unstake)
       }
       if(sdk){
         // Exiting also claims the gauge rewards. Matching tokens arrive merged, and xSHADOW is
@@ -386,7 +394,10 @@ async function main() {
         _print_link(`Exit to S`, async () => window.Sickle.withdraw.withdrawToToken(poolData, info.nftId))
       }
       if(info.has_sickle_account){
-        _print_link(`Claim rewards, NFT ID: ${info.nftId} ${info.earned.toFixed(6)} (xSHADOW)`, sickle_claim)
+        // Without the SDK the local links below list the claim (and pay what the label there says); with it, this link goes through the local build
+        if(!(builtLocally && !window.Sickle)){
+          _print_link(`Claim rewards, NFT ID: ${info.nftId} ${info.earned.toFixed(6)} (xSHADOW)`, builtLocally ? () => window.SickleLocal.harvest.harvestToUnderlying(poolData, info.nftId) : sickle_claim)
+        }
         if(sdk){
           if(info.pendingRewards.length > 0){
             _print_link(`Claim Rewards to S (${rewardLabel})`, async () => window.Sickle.harvest.harvest(poolData, info.nftId))

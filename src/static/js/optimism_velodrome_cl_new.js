@@ -3667,10 +3667,12 @@ async function loadVelodromeSynthetixPoolInfo(
   let nftPositions = []
 
   for (const userNft of userStakedNfts) {
+    let positionData
     try {
-      const [positionData] = await App.ethcallProvider.all([nftContract.positions(userNft)])
+      ;[positionData] = await App.ethcallProvider.all([nftContract.positions(userNft)])
     } catch {
-      return
+      // This NFT's position could not be read: skip it, the others are still shown
+      continue
     }
     const [_earned, decimals0, decimals1] = await App.ethcallProvider.all([
       STAKING_POOL.earned(App.YOUR_ADDRESS, userNft),
@@ -3766,6 +3768,11 @@ async function printVelodromePool(App, info, chain = 'eth', customURLs) {
     return sickle_sdk_harvest(info, nftId)
   }
 
+  // The page's own strategy contract (NFT_FARM_STRATEGY_ADDRESS) is no longer whitelisted in the SickleRegistry, so its Withdraw and Claim
+  // transactions revert: where the local builder supports the position, those two go through it.
+  const localPoolData = { stakingAddress: info.stakingAddress, poolAddress: info.stakeTokenAddress, nftManagerAddress: NFT_POSITION_MANAGER_ADDRESS, tickSpacing: Number(info.poolTickSpacing) || 1 }
+  const builtLocally = !!window.SickleLocal?.canBuildLocally(10, localPoolData)
+
   for (const [index, position] of info.nftPositions.entries() || []) {
     _print(`|    `)
     _print(`|- Nft ID: ${position.nftId} (${position.amount0.toFixed(4)} ${info.token0Symbol} - ${position.amount1.toFixed(4)} ${info.token1Symbol})`)
@@ -3777,7 +3784,7 @@ async function printVelodromePool(App, info, chain = 'eth', customURLs) {
       earningsUsd = earnings * info.rewardTokenPrice
       if (info.has_sickle_account) {
         index < info.nftPositions.length - 1 ? _print_inline(`|    `) : _print_inline(`     `)
-        _print_link(`Withdraw NFT`, () => sickle_unstake(position.nftId))
+        _print_link(`Withdraw NFT`, () => builtLocally ? window.SickleLocal.withdraw.withdrawNft(localPoolData, position.nftId) : sickle_unstake(position.nftId))
         if (window.Sickle) {
           index < info.nftPositions.length - 1 ? _print_inline(`|    `) : _print_inline(`     `)
           _print_link(`Exit to Underlying (${position.amount0.toFixed(4)} ${info.token0Symbol} + ${position.amount1.toFixed(4)} ${info.token1Symbol})`, () => sickle_exitToUnderlying(position.nftId))
@@ -3787,7 +3794,7 @@ async function printVelodromePool(App, info, chain = 'eth', customURLs) {
         index < info.nftPositions.length - 1 ? _print_inline(`|    `) : _print_inline(`     `)
         _print_link(
           `Claim rewards, ${earnings.toFixed(6)} ($${formatMoney(earningsUsd)})`,
-          () => sickle_claim(info.userStakedNfts[earningsIndex])
+          () => builtLocally ? window.SickleLocal.harvest.harvestToUnderlying(localPoolData, info.userStakedNfts[earningsIndex]) : sickle_claim(info.userStakedNfts[earningsIndex])
         )
         if (window.Sickle && earnings > 0) {
           index < info.nftPositions.length - 1 ? _print_inline(`|    `) : _print_inline(`     `)
@@ -3812,7 +3819,6 @@ async function printVelodromePool(App, info, chain = 'eth', customURLs) {
       }
       // Without ?api=true (no Sickle SDK): the actions built locally, without the quote API
       if (window.SickleLocal) {
-        const localPoolData = { stakingAddress: info.stakingAddress, poolAddress: info.stakeTokenAddress, nftManagerAddress: NFT_POSITION_MANAGER_ADDRESS, tickSpacing: Number(info.poolTickSpacing) || 1 }
         const bounds = position.positionData
         const hasRange = bounds?.tickLower !== undefined && bounds?.tickUpper !== undefined && info.poolSlot0
         const inRange = hasRange && info.poolSlot0.tick >= bounds.tickLower && info.poolSlot0.tick < bounds.tickUpper

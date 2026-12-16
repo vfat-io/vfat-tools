@@ -2123,8 +2123,29 @@ function positionAmounts(sqrtPriceX96, tickLower, tickUpper, liquidity) {
   ]
 }
 
+export const MOVED_MESSAGE = 'The price moved or the position changed since this was prepared, nothing was sent. Please try again'
+
+/**
+ * Whether an error of the wallet's EIP-1193 provider (a raw eth_call, no viem in between) is the contract reverting, as opposed to the
+ * network or the node failing. Providers give code 3 with the revert data, or a message "execution reverted..." (code -32000, with or
+ * without data); an internal error (-32603), a rate limit (-32005) or a dropped connection has neither. Unsure counts as not a revert.
+ */
+export function isProviderRevert(error) {
+  if (!error) return false
+  const layers = [error, error.error, error.cause, error.data, error.info?.error].filter(e => e && typeof e === 'object')
+  for (const e of layers) {
+    if (e.code === 3) return true
+    if (typeof e.message === 'string' && /execution reverted|\breverted\b|vm exception.*revert/i.test(e.message)) return true
+  }
+  return false
+}
+
+// The calldata this module built (not the SDK's): the wrappers' last simulation before sending stops on a real revert for these only.
+const locallyBuilt = new WeakSet()
+export const isLocallyBuilt = data => locallyBuilt.has(data)
+
 function callData(ctx, functionName, args) {
-  return {
+  const data = {
     chainId: ctx.chainId,
     address: ctx.chain.nftStrategy,
     abi: NFT_FARM_STRATEGY_ABI,
@@ -2132,4 +2153,6 @@ function callData(ctx, functionName, args) {
     args,
     value: 0n,
   }
+  locallyBuilt.add(data)
+  return data
 }

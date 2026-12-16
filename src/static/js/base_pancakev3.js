@@ -237,7 +237,12 @@ function printCakeV3ContractLinks(App, chefAbi, chefAddr, positionInfos, rewardT
     return sickle_sdk_harvest_pancakev3(positionInfo, nftId, chefAddr)
   }
       
-      for (const [index, info] of positionInfos.entries() || []) {
+      // The page's own strategy contract (NFT_FARM_STRATEGY_ADDRESS) is no longer whitelisted in the SickleRegistry, so its Withdraw and Claim
+  // transactions revert: where the local builder supports the position, those two go through it.
+  const localPoolDataOf = info => ({ stakingAddress: chefAddr, poolAddress: info.poolAddress, nftManagerAddress: NFT_TOKEN_ADDRESS, pid: info.pid, tickSpacing: Number(info.poolTickSpacing) || 1 })
+  const builtLocally = info => !!window.SickleLocal?.canBuildLocally(8453, localPoolDataOf(info))
+
+  for (const [index, info] of positionInfos.entries() || []) {
         const userNftId = info.userNftId;
         const pendingCakes = info.pendingCakes;
         const token0Address = info.token0Address;
@@ -253,7 +258,7 @@ function printCakeV3ContractLinks(App, chefAbi, chefAddr, positionInfos, rewardT
 
         if (has_sickle_account) {
           index < positionInfos.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
-          _print_link(`Withdraw NFT`, () => sickle_unstake(userNftId, token0Address, token1Address))
+          _print_link(`Withdraw NFT`, () => builtLocally(info) ? window.SickleLocal.withdraw.withdrawNft(localPoolDataOf(info), userNftId) : sickle_unstake(userNftId, token0Address, token1Address))
 
           if(window.Sickle){
             index < positionInfos.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
@@ -262,11 +267,13 @@ function printCakeV3ContractLinks(App, chefAbi, chefAddr, positionInfos, rewardT
             _print_link(`Exit to 'ETH'`, () => sickle_exitToToken(info, userNftId))
           }
           
-          index < positionInfos.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
-          _print_link(
-            `Claim rewards, ${pendingCakes.toFixed(6)} ($${formatMoney(earningsUsd)})`,
-            () => sickle_claim(userNftId, token0Address, token1Address)
-          )
+          if (!(builtLocally(info) && !window.Sickle)) {
+            index < positionInfos.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
+            _print_link(
+              `Claim rewards, ${pendingCakes.toFixed(6)} ($${formatMoney(earningsUsd)})`,
+              () => builtLocally(info) ? window.SickleLocal.harvest.harvestToUnderlying(localPoolDataOf(info), userNftId) : sickle_claim(userNftId, token0Address, token1Address)
+            )
+          }
 
           if (window.Sickle && (info.pendingCakes > 0 || info.fees0Raw > 0n || info.fees1Raw > 0n)) {
             index < positionInfos.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
