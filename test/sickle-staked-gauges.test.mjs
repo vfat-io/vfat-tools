@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { decodeFunctionData, encodeFunctionResult, decodeAbiParameters, encodeAbiParameters, toFunctionSelector } from 'viem'
 import * as B from '../src/js/sickle/builder.js'
 import { SICKLE_CHAINS } from '../src/js/sickle/chains.js'
+import { NFT_FARM_STRATEGY_ABI } from '../src/js/sickle/nft-farm-strategy-abi.js'
 import { createWorld, installGlobals, ACTIONS, POOL, SICKLE, WALLET, WETH, USDC } from './helpers/sickle-fakes.mjs'
 
 const ZERO = '0x0000000000000000000000000000000000000000'
@@ -52,6 +53,7 @@ const abi = [
   { name: 'getRewardTokens', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ type: 'address[]' }] },
   { name: 'tickSpacingToFee', type: 'function', stateMutability: 'view', inputs: [{ type: 'int24' }], outputs: [{ type: 'uint24' }] },
   { name: 'tickSpacingInitialFee', type: 'function', stateMutability: 'view', inputs: [{ type: 'int24' }], outputs: [{ type: 'uint24' }] },
+  { name: 'getReward', type: 'function', stateMutability: 'nonpayable', inputs: [{ type: 'uint256' }, { type: 'address[]' }], outputs: [] },
   { name: 'isUnlocked', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ type: 'bool' }] },
   { name: 'ratio', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] },
 ]
@@ -78,7 +80,11 @@ function gaugeWorld(shadow, overrides = {}) {
     const result = (name, value) => encodeFunctionResult({ abi, functionName: name, result: value })
     const name = decoded?.functionName
     // the strategy of this chain: every simulated action succeeds
-    if (target === chain.nftStrategy) return '0x'
+    if (target === chain.nftStrategy) {
+      if (state.strategyFails?.(decodeFunctionData({ abi: NFT_FARM_STRATEGY_ABI, data }))) throw Object.assign(new Error('Too Many Requests'), { code: -32005 })
+      if (state.strategyReverts?.(decodeFunctionData({ abi: NFT_FARM_STRATEGY_ABI, data }))) throw Object.assign(new Error('execution reverted'), { code: 3, data: '0x4789d901' })
+      return '0x'
+    }
     if (name === 'ownerOf') return result(name, state.nftOwner)
     // Shadow's positions(): no nonce/operator words, the tick spacing is the key
     if (name === 'positions' && shadow) return result(name, [BigInt(WETH), BigInt(USDC), 50n, BigInt.asUintN(256, -194500n), BigInt.asUintN(256, -193500n), state.liquidity, 0n, 0n, 0n, 0n])
@@ -97,6 +103,11 @@ function gaugeWorld(shadow, overrides = {}) {
       if (name === 'rewardToken') return result(name, state.gaugeReward)
       if (name === 'stakedContains') return result(name, state.contains)
       if (name === 'getRewardTokens') return result(name, state.listed)
+      if (name === 'getReward') {
+        if (state.claimFails) throw Object.assign(new Error('Too Many Requests'), { code: -32005 })
+        if (state.claimReverts) throw Object.assign(new Error('execution reverted'), { code: 3, data: '0x74ff51ec' })
+        return '0x'
+      }
       if (name === 'earned') return result(name, shadow ? (state.earned[args(decoded)[0].toLowerCase()] ?? 0n) : state.earned)
     }
     if (target === X33) return name === 'isUnlocked' ? result(name, state.unlocked) : result(name, state.x33Ratio)
@@ -125,7 +136,7 @@ const harvestOf = data => data.functionName === 'rebalance' || data.functionName
 const positionOf = data => data.args[0].position ?? data.args[0]
 const claimTokensOf = extraData => decodeAbiParameters([{ type: 'tuple', components: [{ type: 'address[]' }, { type: 'uint8' }] }], extraData)[0]
 
-test('gauge builds are on where a position of that exact manager was compared; Shadow and the rest are off; a gauge needs a staking address that is not the pool and no pid', () => {
+test('gauge builds are on where a position of that exact manager was compared; Shadow is on (held or gauge as the staking address); a gauge needs a staking address that is not the pool and no pid', () => {
   const gauge = { stakingAddress: GAUGE, poolAddress: POOL, nftManagerAddress: AERO_NPM }
   const shadow = { stakingAddress: POOL, poolAddress: POOL, nftManagerAddress: SHADOW_NPM }
   const AERO_NEW = '0xe1f8cd9ac4e4a65f54f38a5cdafca44f6dd68b53'
@@ -146,15 +157,14 @@ test('gauge builds are on where a position of that exact manager was compared; S
   assert.equal(B.canBuildLocally(BASE, { ...gauge, pid: 0 }), false, 'a pid means a MasterChef')
   // an NPM without a gauge profile: a staking address that is not the pool is not a held position
   assert.equal(B.canBuildLocally(BASE, { ...gauge, nftManagerAddress: '0xc741beb2156827704a1466575cca1cbf726a1178' }), false)
-  // Shadow is off, held or gauge
-  assert.equal(B.canBuildLocally(SONIC, shadow), false)
-  assert.equal(B.canBuildLocally(SONIC, { ...shadow, stakingAddress: SHADOW_GAUGE }), false)
-  B.setAllowUnverifiedProfiles(true)
-  assert.equal(B.canBuildLocally(BASE, { ...gauge, nftManagerAddress: AERO_NEW }), true)
-  assert.equal(B.canBuildLocally(10, { ...gauge, stakingAddress: POOL, nftManagerAddress: VELO_B }), true)
   // Shadow: the pool or a gauge as the staking address both go through the gauge lookup
   assert.equal(B.canBuildLocally(SONIC, shadow), true)
   assert.equal(B.canBuildLocally(SONIC, { ...shadow, stakingAddress: SHADOW_GAUGE }), true)
+  assert.equal(B.canBuildLocally(SONIC, { ...shadow, nftManagerAddress: '0x0000000000000000000000000000000000000001' }), false)
+  assert.equal(B.canBuildLocally(SONIC, { ...shadow, pid: 0 }), true, 'a pid is ignored: the gauge of the pool decides')
+  B.setAllowUnverifiedProfiles(true)
+  assert.equal(B.canBuildLocally(BASE, { ...gauge, nftManagerAddress: AERO_NEW }), true)
+  assert.equal(B.canBuildLocally(10, { ...gauge, stakingAddress: POOL, nftManagerAddress: VELO_B }), true)
 })
 
 test('a fake gauge, a gauge of another pool or manager, and someone else\'s Sickle are refused on chain', async () => {
@@ -224,36 +234,158 @@ test('Shadow: the gauge farm, xSHADOW first then the gauge\'s rewards by address
     assert.deepEqual(positionOf(data).farm, { stakingContract: SHADOW_GAUGE, poolIndex: 0n }, `${name} position.farm`)
     assert.equal(positionOf(data).nft, SHADOW_NPM)
     const harvest = harvestOf(data)
-    // [xSHADOW, others ascending], then the pool tokens (xSHADOW is paid as SHADOW, which is already listed)
-    assert.deepEqual(harvest.rewardTokens, [XSHADOW, WS, SHADOW, GEMS, WETH, USDC], `${name} rewardTokens`)
+    // [xSHADOW, others ascending], the pool tokens, then x33 (what the pending xSHADOW is claimed as while x33 is unlocked) last
+    assert.deepEqual(harvest.rewardTokens, [XSHADOW, WS, SHADOW, GEMS, WETH, USDC, X33], `${name} rewardTokens`)
     assert.equal(harvest.amount0Max, 0n)
     assert.equal(harvest.amount1Max, 0n)
     const [list, behavior] = claimTokensOf(harvest.extraData)
     assert.deepEqual(list.map(t => t.toLowerCase()), [XSHADOW, WS, SHADOW, GEMS], `${name} claim list`)
-    assert.equal(behavior, 0)
+    assert.equal(behavior, 1, 'x33 unlocked: xSHADOW is claimed as x33')
     if (data.functionName === 'compound') assert.equal(data.args[2], false)
   }
-  // sweeps hold xSHADOW and SHADOW
+  // sweeps hold xSHADOW, SHADOW and x33
   const exit = await build(gaugeWorld(true), 'exit-underlying')
-  assert.ok([XSHADOW, SHADOW].every(t => exit.args[1].sweepTokens.includes(t) && exit.args[3].includes(t)))
+  assert.ok([XSHADOW, SHADOW, X33].every(t => exit.args[1].sweepTokens.includes(t) && exit.args[3].includes(t)))
   // a pool token the gauge owes the NFT but no longer lists is claimed too, in the list's address order
   const owed = await build(gaugeWorld(true, { earned: { [XSHADOW]: 0n, [SHADOW]: 1n, [USDC]: 5n } }), 'claim-underlying')
   assert.deepEqual(claimTokensOf(owed.args[1].extraData)[0].map(t => t.toLowerCase()), [XSHADOW, WS, SHADOW, GEMS, USDC])
 })
 
-test('Shadow plans pending xSHADOW as SHADOW at half (what the connector pays), merged with the SHADOW reward, whatever x33 says', async () => {
+test('Shadow claims xSHADOW as x33 (behavior 1) while x33 is unlocked, as SHADOW at half (behavior 0) while it is locked; the plan always follows the behavior', async () => {
   mock.method(console, 'warn', () => {})
   B.setAllowUnverifiedProfiles(true)
-  for (const unlocked of [true, false]) {
-    const token = await build(gaugeWorld(true, { unlocked }), 'claim-usdc')
-    const shadowSwaps = token.args[1].swaps.filter(s => s.tokenIn === SHADOW)
-    assert.equal(shadowSwaps.length, 1)
-    assert.equal(shadowSwaps[0].amountIn, 500n * E18 + 20n * E18, `x33 unlocked=${unlocked}: half of the xSHADOW plus the SHADOW reward`)
-    assert.deepEqual(token.args[1].swaps.map(s => s.tokenIn), [SHADOW, GEMS], 'SHADOW stays where xSHADOW was claimed')
-    assert.ok(token.args[1].swaps.every(s => s.tokenIn !== X33), 'x33 is never swapped: the Sickle never gets it')
+  // unlocked: 1 / 2.973013006635432634 = 0.33636, rounded down to 0.336
+  const unlocked = await build(gaugeWorld(true), 'claim-usdc')
+  assert.equal(claimTokensOf(harvestOf(unlocked).extraData)[1], 1)
+  const swaps = unlocked.args[1].swaps.map(s => [s.tokenIn, s.amountIn])
+  assert.deepEqual(swaps.find(([t]) => t === X33), [X33, 1000n * E18 * 336n / 1000n])
+  assert.ok(swaps.some(([t, a]) => t === SHADOW && a === 20n * E18), 'the SHADOW reward is its own claim')
+  assert.equal(swaps.length, 3, 'x33, SHADOW, GEMS (wS earned nothing)')
+
+  // locked: behavior 0, SHADOW at 1/2 merged with the direct SHADOW reward; x33 appears nowhere
+  const locked = await build(gaugeWorld(true, { unlocked: false }), 'claim-usdc')
+  assert.equal(claimTokensOf(harvestOf(locked).extraData)[1], 0)
+  const lockedShadow = locked.args[1].swaps.filter(s => s.tokenIn === SHADOW)
+  assert.equal(lockedShadow.length, 1)
+  assert.equal(lockedShadow[0].amountIn, 500n * E18 + 20n * E18, 'half of the xSHADOW plus the SHADOW reward')
+  assert.deepEqual(locked.args[1].swaps.map(s => s.tokenIn), [SHADOW, GEMS], 'SHADOW stays where xSHADOW was claimed')
+  assert.equal(harvestOf(locked).rewardTokens.includes(X33), false)
+  const lockedUnderlying = await build(gaugeWorld(true, { unlocked: false }), 'claim-underlying')
+  assert.equal(harvestOf(lockedUnderlying).rewardTokens.includes(X33), false)
+  assert.equal(claimTokensOf(harvestOf(lockedUnderlying).extraData)[1], 0)
+
+  // the helpers alone
+  const cfg = { x33: X33, shadow: SHADOW }
+  assert.deepEqual(B.convertShadowRewards(cfg, 8n * E18, { unlocked: true, ratio: 4n * E18 }), { token: X33, amount: 8n * E18 * 250n / 1000n })
+  assert.deepEqual(B.convertShadowRewards(cfg, 22945681022825901n, { unlocked: false }), { token: SHADOW, amount: 11472840511412950n }, 'half, rounded down')
+  const reads = []
+  const client = { readContract: async ({ functionName }) => { reads.push(functionName); return functionName === 'isUnlocked' ? false : 1n } }
+  assert.deepEqual(await B.shadowConversion(client, cfg), { unlocked: false })
+  assert.deepEqual(reads, ['isUnlocked'], 'ratio is only read when unlocked')
+})
+
+test('an x33 reward with no swap route stops the swapping actions with the quote error (nothing is built); claims to the underlying need no swap', async () => {
+  mock.method(console, 'warn', () => {})
+  B.setAllowUnverifiedProfiles(true)
+  const noX33Route = world => {
+    const prev = world.fetchStub
+    world.fetchStub = async (url, init) => {
+      const u = new URL(String(url), 'https://vfat.tools')
+      return u.pathname === '/api/swap-quote' && u.searchParams.get('tokenIn').toLowerCase() === X33
+        ? new Response(JSON.stringify({ error: 'No swap route', code: 'NO_ROUTE' }), { status: 502 })
+        : prev(url, init)
+    }
+    return world
   }
-  // an odd amount rounds down: never more than the chain pays (which rounds up)
-  assert.deepEqual(B.convertShadowRewards({ shadow: SHADOW }, 22945681022825901n), { token: SHADOW, amount: 11472840511412950n })
+  await assert.rejects(build(noX33Route(gaugeWorld(true)), 'claim-usdc'), /No swap route/)
+  const compound = await build(noX33Route(gaugeWorld(true)), 'compound')
+  const swaps = compound.args[1].zap.swaps
+  assert.equal(swaps.some(sw => sw.tokenIn === X33), false, 'x33 has no route: it is not swapped into the add')
+  assert.ok(compound.args[3].includes(X33), 'what the compound leaves is swept to the wallet, x33 included')
+  const underlying = await build(noX33Route(gaugeWorld(true)), 'claim-underlying')
+  assert.equal(underlying.functionName, 'simpleHarvest')
+})
+
+test('a closed Shadow gauge that refuses the claim: Withdraw and Exit are built without the gauge and say what is left behind; claim, compound and rebalance are refused', async () => {
+  mock.method(console, 'warn', () => {})
+  mock.method(console, 'log', () => {})
+  B.setAllowUnverifiedProfiles(true)
+  const refusing = overrides => gaugeWorld(true, { alive: false, claimReverts: true, ...overrides })
+  const notices = []
+  const onNotice = m => notices.push(m)
+
+  // held-style: the manager is the farm, no claim list, no gauge in the call
+  for (const name of ['withdraw', 'exit-underlying', 'exit-native', 'exit-usdc']) {
+    notices.length = 0
+    const data = await build(refusing(), name, { onNotice })
+    assert.equal(positionOf(data).farm.stakingContract, SHADOW_NPM, `${name}: the NFT manager is the farm`)
+    assert.equal(notices.length, 1, `${name}: one notice, before anything is sent`)
+    assert.match(notices[0], /gauge is closed and refuses to pay/)
+    assert.match(notices[0], /1000 (xSHADOW|T)|unpaid gauge rewards are left behind/, name)
+  }
+
+  // claim, compound, rebalance and move are refused with their messages
+  await assert.rejects(build(refusing(), 'claim-underlying'), e => e.userFacing && e.message === B.CLOSED_GAUGE_CLAIM_MESSAGE)
+  await assert.rejects(build(refusing(), 'claim-native'), e => e.userFacing && e.message === B.CLOSED_GAUGE_CLAIM_MESSAGE)
+  for (const name of ['compound', 'rebalance', 'move']) {
+    await assert.rejects(build(refusing(), name), e => e.userFacing && e.message === B.CLOSED_GAUGE_COMPOUND_MESSAGE, name)
+  }
+
+  // Withdraw: if collecting the LP fees reverts in the pool, it is built again with zero maxima
+  const collectReverts = refusing({ strategyReverts: d => d.functionName === 'simpleExit' && d.args[1].amount0Max > 0n })
+  const withdraw = await build(collectReverts, 'withdraw', { onNotice })
+  assert.equal(harvestOf(withdraw).amount0Max, 0n)
+  assert.equal(harvestOf(withdraw).amount1Max, 0n)
+  // Exit that the pool refuses: the message points to Withdraw
+  const blocked = refusing({ strategyReverts: d => d.functionName === 'exit' })
+  for (const name of ['exit-underlying', 'exit-native']) {
+    await assert.rejects(build(blocked, name, { onNotice }), e => e.userFacing && e.message === B.EXIT_BLOCKED_MESSAGE && /Withdraw NFT/.test(e.message), name)
+  }
+  assert.ok((await build(blocked, 'withdraw', { onNotice })).functionName === 'simpleExit', 'Withdraw still works')
+
+  // a closed gauge that still pays, and an open one, are built as before (through the gauge, no notice)
+  notices.length = 0
+  for (const world of [gaugeWorld(true, { alive: false }), gaugeWorld(true, { alive: true, claimReverts: true })]) {
+    const data = await build(world, 'withdraw', { onNotice })
+    assert.equal(positionOf(data).farm.stakingContract, SHADOW_GAUGE)
+  }
+  assert.equal(notices.length, 0)
+})
+
+test('only a contract revert makes the gauge "refuse"; a network error stops the build with a try-again message, nothing is built', async () => {
+  mock.method(console, 'warn', () => {})
+  mock.method(console, 'log', () => {})
+  B.setAllowUnverifiedProfiles(true)
+  const notices = []
+  const onNotice = m => notices.push(m)
+
+  // getReward fails to be asked: every action stops, none is built or skips the rewards
+  for (const name of Object.keys(ACTIONS)) {
+    await assert.rejects(build(gaugeWorld(true, { alive: false, claimFails: true }), name, { onNotice }), e => e.userFacing === true && e.message === B.GAUGE_CHECK_FAILED_MESSAGE, name)
+  }
+  assert.equal(notices.length, 0, 'no "rewards are left behind" notice on a network error')
+  // the same call reverting is the refusal
+  assert.ok((await build(gaugeWorld(true, { alive: false, claimReverts: true }), 'withdraw', { onNotice })).functionName)
+  assert.equal(notices.length, 1)
+
+  // Withdraw's check: a network error neither switches to zero maxima nor passes
+  const refusing = overrides => gaugeWorld(true, { alive: false, claimReverts: true, ...overrides })
+  await assert.rejects(build(refusing({ strategyFails: d => d.functionName === 'simpleExit' }), 'withdraw', { onNotice }), e => e.userFacing && e.message === B.SIMULATION_FAILED_MESSAGE)
+  // Exit to underlying: no "use Withdraw" message on a network error
+  await assert.rejects(build(refusing({ strategyFails: d => d.functionName === 'exit' }), 'exit-underlying', { onNotice }), e => e.userFacing && e.message === B.SIMULATION_FAILED_MESSAGE)
+  // Exit to a token: every candidate's simulation failing for the network is not "the pool refuses"
+  await assert.rejects(build(refusing({ strategyFails: d => d.functionName === 'exit' }), 'exit-native', { onNotice }), e => e.userFacing && e.message === B.SIMULATION_FAILED_MESSAGE)
+})
+
+test('isContractRevert tells a revert from a failure to ask', async () => {
+  const { BaseError, ContractFunctionRevertedError, ExecutionRevertedError, HttpRequestError, TimeoutError } = await import('viem')
+  const wrap = cause => Object.assign(new BaseError('outer', { cause }), {})
+  assert.equal(B.isContractRevert(wrap(new ContractFunctionRevertedError({ abi: [], functionName: 'f', data: '0x74ff51ec' }))), true, 'a revert with data')
+  assert.equal(B.isContractRevert(wrap(new ExecutionRevertedError({ message: 'execution reverted' }))), true, 'a plain execution reverted')
+  assert.equal(B.isContractRevert(wrap(new ContractFunctionRevertedError({ abi: [], functionName: 'f', message: 'internal error' }))), false, 'an internal error (-32603) has no revert data')
+  assert.equal(B.isContractRevert(wrap(new HttpRequestError({ url: 'http://x' }))), false)
+  assert.equal(B.isContractRevert(wrap(new TimeoutError({ body: {}, url: 'http://x' }))), false)
+  assert.equal(B.isContractRevert(new Error('fetch failed')), false)
 })
 
 test('a closed gauge refuses compound and rebalance at once, with no quotes; withdraw, exit and claim stay', async () => {

@@ -21,10 +21,9 @@ test('without the SDK a locally built position gets every link; with the SDK non
   assert.deepEqual(localLinks(42161, pancake, 1, { labels, range }), [])
 })
 
-test('positions that do not build locally get nothing: Pancake on Ethereum and Linea, Shadow, an unknown manager', () => {
+test('positions that do not build locally get nothing: Pancake on Ethereum and Linea, an unknown manager', () => {
   assert.deepEqual(localLinks(1, { ...pancake, stakingAddress: '0x556b9306565093c855aea9ae92a594704c2cd59e' }, 1, { labels, range }), [])
   assert.deepEqual(localLinks(59144, pancake, 1, { labels, range }), [])
-  assert.deepEqual(localLinks(146, { stakingAddress: POOL, poolAddress: POOL, nftManagerAddress: '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406' }, 1, { labels, range }), [])
   assert.deepEqual(localLinks(42161, { ...pancake, nftManagerAddress: '0x0000000000000000000000000000000000000001' }, 1, { labels, range }), [])
 })
 
@@ -42,4 +41,9 @@ test('the gauge gates reach the links: staked Aerodrome 0x8279 and Velodrome 0x4
   assert.equal(localLinks(10, gauge('0x416b433906b1b72fa758e166e239c43d68dc6f29'), 1, { labels, range }).length, 6)
   assert.equal(localLinks(10, gauge('0xf7f8ccce99ca2896ec75d3a399d152db96808399'), 1, { labels, range }).length, 6)
   assert.equal(localLinks(8453, gauge('0xe1f8cd9ac4e4a65f54f38a5cdafca44f6dd68b53'), 1, { labels, range }).length, 0)
+})
+
+test('Shadow positions get the local links (the gauge of the pool decides on chain)', () => {
+  const shadow = { stakingAddress: POOL, poolAddress: POOL, nftManagerAddress: '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406', tickSpacing: 5 }
+  assert.deepEqual(names(localLinks(146, shadow, 1, { labels, range })), ['eu', 'et', 'cu', 'ct', 'rb', 'cp'])
 })

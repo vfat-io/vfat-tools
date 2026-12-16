@@ -11,6 +11,7 @@
 import { OperationType, describeError, getNativeTokenSymbol, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId, notifyUser } from './utils.js'
 import { canBuildLocally, canSwapLocallyFor, buildWithdrawNft, buildExitToUnderlying, buildExitToToken } from './builder.js'
 import { isNftStrategyWhitelisted } from './whitelist.js'
+import { confirmWithSummary } from './swap-summary.js'
 
 /**
  * Native token address (ETH) - common across all EVM chains
@@ -74,7 +75,7 @@ export async function withdrawNft(poolData, nftId) {
       try {
         callData = await buildWithdrawNft({ chainId, poolData, nftId, provider, account: walletAddress, onNotice: notifyUser })
       } catch (error) {
-        if (!window.Sickle?.NftPool) throw error
+        if (error?.userFacing || !window.Sickle?.NftPool) throw error
         console.warn('Local withdraw build failed, falling back to the Sickle SDK:', error)
       }
     }
@@ -130,7 +131,7 @@ Proceed with exit?`
       try {
         callData = await buildExitToUnderlying({ chainId, poolData, nftId, provider, account: walletAddress, onNotice: notifyUser })
       } catch (error) {
-        if (!window.Sickle?.NftPool) throw error
+        if (error?.userFacing || !window.Sickle?.NftPool) throw error
         console.warn('Local exit build failed, falling back to the Sickle SDK:', error)
       }
     }
@@ -175,29 +176,34 @@ export async function withdrawToToken(poolData, nftId, tokenAddress = NATIVE_TOK
 
     console.log('💰 Withdrawing NFT #' + nftId + ' to token:', tokenAddress)
 
-    // Show confirmation dialog
     const nativeSymbol = getNativeTokenSymbol(chainId)
-    
-    const confirmMessage = `Exit NFT #${nftId} to ${nativeSymbol}?
+    const question = `Exit NFT #${nftId} to ${nativeSymbol}?`
+    const proceed = 'Proceed with Exit?'
 
-Proceed with Exit?`
-
-    if (!confirm(confirmMessage)) {
-      console.log('Withdrawal cancelled by user')
-      return
-    }
-
-    // Get transaction call data, built locally when supported, else from the SDK (quote API)
+    // Built locally when supported: build first, then ask once, with the expected amount and the swap loss. Else (or if that build fails
+    // and the SDK takes over) the SDK path asks first, as it always did.
     let callData
     if (canSwapLocallyFor(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
         callData = await buildExitToToken({ chainId, poolData, nftId, provider, tokenOut: tokenAddress, account: walletAddress, onNotice: notifyUser })
       } catch (error) {
-        if (!window.Sickle?.NftPool) throw error
+        if (error?.userFacing || !window.Sickle?.NftPool) throw error
         console.warn('Local exit build failed, falling back to the Sickle SDK:', error)
       }
+      if (callData) {
+        if (!confirmWithSummary(question, proceed, callData, nativeSymbol)) {
+          console.log('Withdrawal cancelled by user')
+          return
+        }
+      }
     }
-    if (!callData) callData = await createNftPool(poolData, chainId).exit({ nftId: Number(nftId) }).toToken({ tokenAddress: tokenAddress }).getCallData(walletAddress)
+    if (!callData) {
+      if (!confirm(`${question}\n\n${proceed}`)) {
+        console.log('Withdrawal cancelled by user')
+        return
+      }
+      callData = await createNftPool(poolData, chainId).exit({ nftId: Number(nftId) }).toToken({ tokenAddress: tokenAddress }).getCallData(walletAddress)
+    }
 
     // Encode transaction data
     const encodedData = encodeTransactionData(callData)

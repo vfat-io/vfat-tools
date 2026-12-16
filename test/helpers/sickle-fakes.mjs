@@ -100,6 +100,9 @@ export function createWorld() {
         if (state.txReverts(target, data)) throw revert()
         return '0x'
       }
+      // ERC-20 metadata of the market tokens (symbol is the address' first bytes; only decimals matter to the amounts)
+      if (data === '0x313ce567' && MARKET[target]) return encodeFunctionResult({ abi: [{ name: 'decimals', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint8' }] }], functionName: 'decimals', result: MARKET[target].decimals })
+      if (data === '0x95d89b41' && MARKET[target]) return encodeFunctionResult({ abi: [{ name: 'symbol', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ type: 'string' }] }], functionName: 'symbol', result: `T${target.slice(2, 6)}` })
       const { functionName, args } = decodeFunctionData({ abi, data })
       const result = value => encodeFunctionResult({ abi, functionName, result: value })
       switch (functionName) {

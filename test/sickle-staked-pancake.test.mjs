@@ -111,11 +111,8 @@ test('held and staked positions are gated apart: staked is on where Pancake was 
   assert.equal(B.canBuildLocally(42161, { ...staked, pid: 'x' }), false)
   // a manager without a staked farm in the table, and a held row used as staked
   assert.equal(B.canBuildLocally(42161, { ...staked, nftManagerAddress: '0xc36442b4a4522e871399cd717abdd847ab11fe88' }), false)
-  // Shadow is off (held and gauge alike)
-  B.setAllowUnverifiedProfiles(true)
-  assert.equal(B.canBuildLocally(146, { stakingAddress: POOL, poolAddress: POOL, nftManagerAddress: '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406' }), true, 'unverified rows open with the harness switch')
-  B.setAllowUnverifiedProfiles(false)
-  assert.equal(B.canBuildLocally(146, { stakingAddress: POOL, poolAddress: POOL, nftManagerAddress: '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406' }), false, 'Shadow held is off')
+  // Shadow is on (the pool or its gauge as the staking address)
+  assert.equal(B.canBuildLocally(146, { stakingAddress: POOL, poolAddress: POOL, nftManagerAddress: '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406' }), true)
 })
 
 test('the page\'s MasterChef, pid and pool are checked on chain and refused with a reason', async () => {

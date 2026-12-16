@@ -12,7 +12,7 @@
  * FarmRouteWorkflows plan them.
  */
 
-import { createPublicClient, custom, encodeAbiParameters, encodeFunctionData, zeroAddress } from 'viem'
+import { createPublicClient, custom, encodeAbiParameters, encodeFunctionData, formatEther, zeroAddress } from 'viem'
 import { NFT_FARM_STRATEGY_ABI, NFT_SETTINGS_REGISTRY_ABI } from './nft-farm-strategy-abi.js'
 import { getSickleChain } from './chains.js'
 import { NATIVE_TOKEN, DEFAULT_SLIPPAGE_BPS, canSwapLocally, quoteSwap, dustValueUsd, swapParams, isUnswappable, isTransientSwapError } from './swap.js'
@@ -43,6 +43,9 @@ const DEFAULT_REMOVAL_SLIPPAGE_BPS = 50
 
 // Fee the strategy charges on harvested fees that are compounded or swept (harvestFee 0.9%), in 1/10000.
 const HARVEST_FEE_BP = 90n
+
+// Fee the strategy charges on what a withdrawal that swaps pays out (tokensOut is its basis: 0.09%, seen in eth_simulateV1), in 1/10000.
+const WITHDRAW_SWAP_FEE_BP = 9n
 
 // Rebalance fee on the withdrawn liquidity, by the pool's fee tier (rebalanceFee: 0.01% / 0.03% / 0.05%), in 1/10000.
 const rebalanceFeeBp = fee => fee <= 500 ? 1n : fee <= 3000 ? 3n : 5n
@@ -131,7 +134,7 @@ const FAMILIES = {
  *             { gauge: { voter, rewardToken } }: Slipstream gauges, one per pool, that take the NFT in custody. The pages pass
  *               the gauge as the staking address and no pid. `voter` is the Voter of the manager's pool factory (read from the CLFactory
  *               that vfat-api's config names), the root of trust for a gauge: the page's own gauge is never taken at its word
- *             { shadow: { voter, poolFactory, rewardToken, shadow } }: Shadow (Ramses V3): the NFT stays with the Sickle while
+ *             { shadow: { voter, poolFactory, rewardToken, x33, shadow } }: Shadow (Ramses V3): the NFT stays with the Sickle while
  *               the pool's gauge pays its holder, so the gauge is the farm whenever the pool has one (the page's staking address, the pool
  *               or the gauge, is not trusted). Held and staked are not told apart: a held build would skip the gauge's rewards
  *  inPlaceUpdate - compound's third argument: the farm config's inPlaceUpdate for a held NFT (vfat-api
@@ -163,12 +166,13 @@ const VELODROME_VOTER = '0x41c914ee0c7e1a5edcd0295623e6dc557b5abf3c'
 const VELO = '0x9560e827af36c94d2ac33a39bce1fe78631088db'
 const slipstreamGauge = (voter, rewardToken, profile = slipstream) => ({ ...profile, staked: { gauge: { voter, rewardToken } } })
 
-// Shadow's gauge rewards: xSHADOW (the config's rewardToken) is paid as SHADOW at half, see convertShadowRewards.
+// Shadow's gauge rewards: xSHADOW (the config's rewardToken) is claimed as x33 while x33 is unlocked (claim behavior 1), else as SHADOW at half (behavior 0), see convertShadowRewards.
 const SHADOW_STAKED = {
   shadow: {
     voter: '0x9f59398d0a397b2eeb8a6123a6c7295cb0b0062d',
     poolFactory: '0xcd2d0637c94fe77c2896bbcbb174ceffb08de6d7',
     rewardToken: '0x5050bc082ff4a74fb6b0b04385defddb114b2424',
+    x33: '0x3333111a391cc08fa51353e9195526a70b333333',
     shadow: '0x3333b97138d4b086720b5ae8a7844b1345a33333',
   },
 }
@@ -206,7 +210,7 @@ const PROFILES = {
     // Shadow: its gauge rewards accrue while the Sickle holds the NFT and only the holder can claim them, so every Shadow build goes
     // through the pool's gauge when there is one (kind 'shadow'); there is no held build without it.
     // The quoter matters: Shadow's pools can be thin enough for a zap-in swap to move the price out of the new range.
-    '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406': { ...ramsesV3, quoter: '0x219b7adebc0935a3ec889a148c6924d51a07535a', quoterKey: 'tickSpacing', staked: SHADOW_STAKED }, // Shadow
+    '0x12e66c8f215ddd5d48d150c8f46ad0c6fb0f4406': { ...ramsesV3, quoter: '0x219b7adebc0935a3ec889a148c6924d51a07535a', quoterKey: 'tickSpacing', staked: SHADOW_STAKED, verified: STAKED }, // Shadow
   },
   999: {
     '0x6eda206207c09e5428f281761ddc0d300851fbc8': univ3, // Hyperswap
@@ -491,10 +495,17 @@ const SLIPSTREAM_GAUGE_ABI = [
 const SHADOW_GAUGE_ABI = [
   { name: 'getRewardTokens', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'address[]' }] },
   { name: 'earned', type: 'function', stateMutability: 'view', inputs: [{ name: 'token', type: 'address' }, { name: 'tokenId', type: 'uint256' }], outputs: [{ name: '', type: 'uint256' }] },
+  { name: 'getReward', type: 'function', stateMutability: 'nonpayable', inputs: [{ name: 'tokenId', type: 'uint256' }, { name: 'tokens', type: 'address[]' }], outputs: [] },
 ]
 
 const CL_FACTORY_ABI = [
   { name: 'getPool', type: 'function', stateMutability: 'view', inputs: [{ name: 'tokenA', type: 'address' }, { name: 'tokenB', type: 'address' }, { name: 'tickSpacing', type: 'int24' }], outputs: [{ name: '', type: 'address' }] },
+]
+
+// x33, the wrapper xSHADOW is claimed as while isUnlocked(): ratio() is the xSHADOW one x33 is worth (1e18 = 1).
+const X33_ABI = [
+  { name: 'isUnlocked', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'bool' }] },
+  { name: 'ratio', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'uint256' }] },
 ]
 
 const SICKLE_APPROVED_ABI = [{
@@ -526,8 +537,19 @@ export function canBuildLocally(chainId, poolData) {
  */
 export async function buildWithdrawNft(params) {
   return buildWithMerkl(params, async ctx => {
-    const claims = await loadClaims(ctx)
-    return callData(ctx, 'simpleExit', [nftPosition(ctx, claims), simpleHarvest(ctx, claims), '0x'])
+    await noticeGaugeLeftBehind(ctx)
+    const make = async () => {
+      const claims = await loadClaims(ctx)
+      return callData(ctx, 'simpleExit', [nftPosition(ctx, claims), simpleHarvest(ctx, claims), '0x'])
+    }
+    const data = await make()
+    // Skipping a closed gauge: if collecting the LP fees reverts in the pool (it does for some), the NFT still moves with zero maxima.
+    if (ctx.gaugeRefuses && params.account && await revertsOrStop(ctx, params.account, data)) {
+      ctx.lpFees = false
+      ctx.fees = undefined
+      return make()
+    }
+    return data
   })
 }
 
@@ -539,6 +561,7 @@ export async function buildWithdrawNft(params) {
 export async function buildExitToUnderlying(params) {
   return buildWithMerkl(params, async ctx => {
     if (ctx.liquidity === 0n) throw new Error(`NFT #${params.nftId} has no liquidity to exit. Use Withdraw NFT instead.`)
+    await noticeGaugeLeftBehind(ctx)
 
     // As in the quote API, the harvest outputs are the tokens claimed (merged by token). The strategy
     // charges its harvest fee on outputTokens, then sweeps them.
@@ -570,7 +593,10 @@ export async function buildExitToUnderlying(params) {
       tokensOut: [],
       extraData: '0x',
     }
-    return callData(ctx, 'exit', [nftPosition(ctx, claims), harvestParams, withdrawParams, finalSweep(ctx, [...ctx.tokens, ...claimableTokens(ctx), ...claims.map(c => c.token)])])
+    const data = callData(ctx, 'exit', [nftPosition(ctx, claims), harvestParams, withdrawParams, finalSweep(ctx, [...ctx.tokens, ...claimableTokens(ctx), ...claims.map(c => c.token)])])
+    // A position skipping a closed gauge is checked by simulation: some pools refuse to remove its liquidity, and only Withdraw works.
+    if (ctx.gaugeRefuses && params.account && await revertsOrStop(ctx, params.account, data)) throw Object.assign(new Error(EXIT_BLOCKED_MESSAGE), { userFacing: true })
+    return data
   })
 }
 
@@ -581,6 +607,7 @@ export async function buildExitToUnderlying(params) {
  */
 export async function buildClaimToUnderlying(params) {
   return buildWithMerkl(params, async ctx => {
+    assertGaugePays(ctx)
     const claims = await loadClaims(ctx)
     if (claims.length === 0) throw new Error(`NFT #${params.nftId} has no fees to claim.`)
     return callData(ctx, 'simpleHarvest', [nftPosition(ctx, claims), simpleHarvest(ctx, claims)])
@@ -604,11 +631,14 @@ export function canSwapLocallyFor(chainId, poolData) {
  */
 export async function buildHarvestToToken({ tokenOut = NATIVE_TOKEN, slippageBps = DEFAULT_SLIPPAGE_BPS, ...params }) {
   return buildWithMerkl(params, async ctx => {
+    assertGaugePays(ctx)
     const claims = await loadClaims(ctx)
     if (claims.length === 0) throw new Error(`NFT #${params.nftId} has no fees to claim.`)
 
     const harvestParams = await planHarvest(ctx, claims, tokenOut.toLowerCase(), slippageBps)
-    return callData(ctx, 'harvest', [nftPosition(ctx, claims), harvestParams])
+    const data = callData(ctx, 'harvest', [nftPosition(ctx, claims), harvestParams])
+    await noteSummary(ctx, data, tokenOut.toLowerCase(), harvestParams)
+    return data
   })
 }
 
@@ -622,8 +652,9 @@ export async function buildHarvestToToken({ tokenOut = NATIVE_TOKEN, slippageBps
  */
 export async function buildExitToToken({ tokenOut = NATIVE_TOKEN, slippageBps = DEFAULT_SLIPPAGE_BPS, ...params }) {
   const { account } = params
-  return buildWithMerkl(params, async ctx => {
+  const exit = async ctx => {
     if (ctx.liquidity === 0n) throw new Error(`NFT #${params.nftId} has no liquidity to exit. Use Withdraw NFT instead.`)
+    await noticeGaugeLeftBehind(ctx)
 
     const out = tokenOut.toLowerCase()
     // The claims and the swaps that turn them into `out`; planned again when the Merkl claim has to be left out.
@@ -639,7 +670,9 @@ export async function buildExitToToken({ tokenOut = NATIVE_TOKEN, slippageBps = 
     const make = async ({ claims, harvestParams, sqrtPriceX96 }, swapInputScaleBps, avoidPool = false) => {
       const withdraw = await planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleBps, avoidPool)
       const sweep = finalSweep(ctx, [...withdraw.outTokens, ...claimableTokens(ctx), ...claims.map(c => c.token)])
-      return { withdraw, data: callData(ctx, 'exit', [nftPosition(ctx, claims), harvestParams, withdraw.params, sweep]) }
+      const data = callData(ctx, 'exit', [nftPosition(ctx, claims), harvestParams, withdraw.params, sweep])
+      await noteSummary(ctx, data, out, harvestParams, withdraw)
+      return { withdraw, data }
     }
 
     let planned = await plan()
@@ -679,6 +712,16 @@ export async function buildExitToToken({ tokenOut = NATIVE_TOKEN, slippageBps = 
       if (await succeeds(ctx, account, candidate.data)) return candidate.data
     }
     throw new Error('Exit simulation failed at every swap size; not sending.')
+  }
+  return buildWithMerkl(params, async ctx => {
+    try {
+      return await exit(ctx)
+    } catch (e) {
+      // A position skipping a closed gauge whose pool refuses to remove liquidity: only Withdraw works.
+      if (ctx.gaugeRefuses && ctx.simulationFault && !e.userFacing) throw Object.assign(new Error(SIMULATION_FAILED_MESSAGE), { userFacing: true })
+      if (ctx.gaugeRefuses && !e.userFacing && !isTransientSwapError(e) && /simulation failed/.test(e.message)) throw Object.assign(new Error(EXIT_BLOCKED_MESSAGE), { userFacing: true })
+      throw e
+    }
   }, { simulates: true })
 }
 
@@ -833,6 +876,89 @@ export async function buildRebalance({ minPricePercentage, maxPricePercentage, s
   }, { simulates: true })
 }
 
+// What an exit or claim to one token is expected to do, for the confirm dialog (see swap-summary.js). Kept beside the calldata, never in it:
+// planNotes holds each plan's swaps and what it leaves unswapped, summaries the finished summary per calldata object.
+const planNotes = new WeakMap()
+const summaries = new WeakMap()
+export const swapSummaryOf = data => summaries.get(data) ?? null
+
+const ERC20_META_ABI = [
+  { name: 'symbol', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'string' }] },
+  { name: 'decimals', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'uint8' }] },
+]
+
+async function tokenMeta(ctx, token) {
+  if (token === NATIVE_TOKEN) return { token, native: true, symbol: null, decimals: 18 }
+  const read = functionName => ctx.client.readContract({ address: token, abi: ERC20_META_ABI, functionName })
+  // No decimals, no amount: a guess would show a wrong figure (the summary is then left out)
+  const [symbol, decimals] = await Promise.all([read('symbol').catch(() => null), read('decimals')])
+  return { token, native: false, symbol: symbol ?? `${token.slice(0, 8)}...`, decimals: Number(decimals) }
+}
+
+// The summary of the finished calldata: what arrives (after the strategy's fee on the claimed fees), the swap loss and what stays unswapped.
+// A summary is a convenience for the dialog: if it can't be made the build still stands (null; the dialog then says it knows nothing).
+async function noteSummary(ctx, data, out, harvestParams, withdraw) {
+  try {
+    const harvestNotes = planNotes.get(harvestParams)
+    const withdrawNotes = withdraw && planNotes.get(withdraw)
+    const wrappedOut = wrapped(ctx, out)
+    const sum = list => list.reduce((total, amount) => total + amount, 0n)
+    const routes = [...harvestNotes.routes, ...(withdrawNotes?.routes ?? [])]
+
+    const claimedOut = sum(harvestNotes.routes.map(r => r.amountOut)) + sum(harvestNotes.kept.filter(c => sameToken(ctx, c.token, wrappedOut)).map(c => c.amount))
+    // A withdrawal that swaps pays its fee on everything it leaves (the swapped token and the unswapped remainders).
+    const withdrawFee = amount => withdrawNotes?.routes.length > 0 ? amount - amount * WITHDRAW_SWAP_FEE_BP / 10000n : amount
+    const expected = claimedOut - claimedOut * HARVEST_FEE_BP / 10000n + (withdrawNotes ? withdrawFee(withdrawNotes.direct + sum(withdrawNotes.routes.map(r => r.amountOut))) : 0n)
+
+    // The claimed fees pay the strategy's fee whether they are swapped or kept.
+    const afterFee = harvestNotes.kept.map(c => ({ token: c.token, amount: c.amount - c.amount * HARVEST_FEE_BP / 10000n }))
+    const unswapped = mergeTokens([...afterFee, ...(withdrawNotes?.kept ?? []).map(c => ({ token: c.token, amount: withdrawFee(c.amount) }))].filter(c => !sameToken(ctx, c.token, wrappedOut) && c.amount > 0n))
+
+    // The loss of each swap, judged as the balancing swaps are: pool price for two pool tokens, else the aggregator's USD values.
+    const state = routes.length > 0 ? await poolPrice(ctx) : null
+    let unknown = false
+    let worstPct = 0
+    let judged = 0
+    let lossUsd = 0
+    let usdKnown = true
+    let weighted = 0
+    let weight = 0
+    for (const route of routes) {
+      const inUsd = typeof route.amountInUsd === 'number' && Number.isFinite(route.amountInUsd) ? route.amountInUsd : null
+      if (inUsd !== null && inUsd < MAX_SKIPPED_ZAP_SWAP_USD) continue
+      const pct = balancingSwapLoss(ctx, state, route)
+      if (pct === null) { unknown = true; continue }
+      judged++
+      worstPct = Math.max(worstPct, pct)
+      const usd = typeof route.amountOutUsd === 'number' && inUsd !== null && !(ctx.tokens.includes(route.tokenIn) && ctx.tokens.includes(route.tokenOut)) ? inUsd - route.amountOutUsd
+        : inUsd !== null ? pct / 100 * inUsd : null
+      if (usd === null || inUsd === null) { usdKnown = false } else { lossUsd += usd; weighted += pct * inUsd; weight += inUsd }
+    }
+    const lossPct = unknown ? null : usdKnown && weight > 0 ? weighted / weight : routes.length === 0 ? 0 : worstPct
+
+    // What the out token is worth, from the swaps' own prices.
+    const priced = routes.filter(r => typeof r.amountOutUsd === 'number' && Number.isFinite(r.amountOutUsd) && r.amountOut > 0n)
+    const outUnit = sum(priced.map(r => r.amountOut))
+    const expectedUsd = outUnit > 0n ? Number(expected) / Number(outUnit) * priced.reduce((total, r) => total + r.amountOutUsd, 0) : null
+
+    const metas = await Promise.all([out, ...unswapped.map(u => u.token)].map(token => tokenMeta(ctx, token)))
+    summaries.set(data, {
+      out: metas[0],
+      expected,
+      expectedUsd,
+      swaps: routes.length,
+      lossPct,
+      lossUsd: unknown || !usdKnown ? null : lossUsd,
+      worstPct,
+      judged,
+      fees: { harvestBp: Number(HARVEST_FEE_BP), withdrawBp: withdrawNotes?.routes.length > 0 ? Number(WITHDRAW_SWAP_FEE_BP) : 0 },
+      unswapped: unswapped.map((u, i) => ({ ...u, ...metas[i + 1] })),
+    })
+  } catch (e) {
+    console.warn('Could not summarize the swaps:', e)
+  }
+}
+
 // NftHarvest for a claim to `out`: claims in `out`, non-transferrable or worth < $0.10 are kept
 // as-is, the rest are swapped, one swap per claim entry (a Merkl reward in the token of a fee is swapped on its own).
 // Ported from the quote API's planHarvest / buildHarvestRoute.
@@ -873,13 +999,15 @@ export async function planHarvest(ctx, claims, out, slippageBps, { keepOnError =
   const unwrap = out === NATIVE_TOKEN && outTokens.includes(wrappedOut)
   const outputTokens = outTokens.map(t => unwrap && t === wrappedOut ? NATIVE_TOKEN : t)
 
-  return {
+  const params = {
     harvest: simpleHarvest(ctx, claims),
     swaps: routes.map(swapParams),
     // The quote API lists the native token first here (but not in sweepTokens).
     outputTokens: transferable(ctx, unwrap ? [NATIVE_TOKEN, ...outputTokens] : outputTokens),
     sweepTokens: harvestSweepTokens(ctx, outputTokens, claims),
   }
+  planNotes.set(params, { routes, kept: planned.filter(p => p.keep).map(p => p.keep) })
+  return params
 }
 
 // NftWithdraw removing all liquidity and swapping both tokens to `out`. Ported from the quote API's
@@ -905,7 +1033,7 @@ async function planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleB
   ].filter(t => t.amount > 0n)
   const outTokens = outAmounts.map(t => t.token)
 
-  return {
+  const plan = {
     outTokens,
     params: {
       zap: {
@@ -926,6 +1054,8 @@ async function planWithdraw(ctx, sqrtPriceX96, out, slippageBps, swapInputScaleB
       extraData: '0x',
     },
   }
+  planNotes.set(plan, { routes, direct, kept: ctx.tokens.map((token, i) => ({ token, amount: sameToken(ctx, token, out) ? 0n : base[i] - amounts[i] })) })
+  return plan
 }
 
 // The pool's price and tick, and its fee in pips (the position's key, the pool's fee() or the Algebra pool's current fee).
@@ -1475,11 +1605,43 @@ class Skipped {
   }
 }
 
+export const GAUGE_CHECK_FAILED_MESSAGE = 'Could not check this pool\'s gauge right now (network problem), please try again'
+export const SIMULATION_FAILED_MESSAGE = 'Could not simulate this action right now (network problem), please try again'
+
+// Whether a failed eth_call is the contract reverting, as opposed to the node or the network failing (timeout, rate limit, 5xx, internal error).
+// What the providers give: a revert with data (code 3) is a ContractFunctionRevertedError carrying the revert data; a plain "execution reverted"
+// (-32000) is an ExecutionRevertedError; an internal error (-32603) also becomes a ContractFunctionRevertedError, but has no data and a
+// different reason. Anything not clearly a revert is not one.
+export function isContractRevert(error) {
+  const found = error?.walk ? error.walk(e => e?.name === 'ExecutionRevertedError' || e?.name === 'ContractFunctionRevertedError') : null
+  if (!found) return false
+  if (found.name === 'ExecutionRevertedError') return true
+  return (typeof found.raw === 'string' && found.raw.length > 2) || !!found.data || /^execution reverted/i.test(found.reason ?? '')
+}
+
+// succeeds() for the checks that must tell a revert from a failure to ask: true when it reverted, false when it passed; anything else stops the build.
+async function revertsOrStop(ctx, account, data) {
+  try {
+    await ctx.client.call({ account, to: data.address, data: encodeFunctionData(data), value: data.value })
+    return false
+  } catch (e) {
+    if (isContractRevert(e)) {
+      console.warn('Simulation reverted:', e.shortMessage || e.message)
+      return true
+    }
+    console.warn('Could not simulate:', e)
+    throw Object.assign(new Error(SIMULATION_FAILED_MESSAGE), { userFacing: true })
+  }
+}
+
+// A simulation that failed for another reason than a revert is remembered on the build (ctx.simulationFault), whatever the caller does with
+// the false: the checks that follow can then tell "the pool refuses" from "could not ask". The result is unchanged.
 async function succeeds(ctx, account, data) {
   try {
     await ctx.client.call({ account, to: data.address, data: encodeFunctionData(data), value: data.value })
     return true
   } catch (e) {
+    if (!isContractRevert(e)) ctx.simulationFault = e
     console.warn('Simulation reverted:', e.shortMessage || e.message)
     return false
   }
@@ -1571,9 +1733,32 @@ async function loadMasterChef(ctx, poolData, account) {
   ctx.rewards = [{ token: rewardToken, amount: position.tokenRewards[0] ?? 0n }].filter(r => r.amount > 0n)
 }
 
+// Claims on a position whose closed gauge refuses to pay: nothing to claim.
+function assertGaugePays(ctx) {
+  if (ctx.gaugeRefuses) throw Object.assign(new Error(CLOSED_GAUGE_CLAIM_MESSAGE), { userFacing: true })
+}
+
+// Withdraw and Exit of such a position skip the gauge: say, before anything is sent, which rewards it leaves behind (what earned() reads).
+async function noticeGaugeLeftBehind(ctx) {
+  if (!ctx.gaugeRefuses || ctx.gaugeNoticed) return
+  ctx.gaugeNoticed = true
+  let amounts = ''
+  try {
+    const metas = await Promise.all(ctx.gaugeRefuses.earned.map(r => tokenMeta(ctx, r.token)))
+    amounts = ctx.gaugeRefuses.earned.map((r, i) => `${Number(r.amount) / 10 ** metas[i].decimals} ${metas[i].symbol}`).join(', ')
+  } catch (e) {
+    console.warn('Could not read the gauge rewards left behind:', e)
+  }
+  notice(ctx, `This pool's gauge is closed and refuses to pay this position's rewards, so this action skips it${amounts ? `: ${amounts} of unpaid gauge rewards are left behind` : ': its unpaid gauge rewards are left behind'}.`)
+}
+
 // The message for compound and rebalance on a closed gauge. `userFacing`: the wrappers show it instead of falling back to the SDK.
+export const CLOSED_GAUGE_CLAIM_MESSAGE = 'This pool\'s gauge is closed and refuses to pay this position\'s rewards, so there is nothing to claim here: withdraw or exit the position instead'
+export const CLOSED_GAUGE_COMPOUND_MESSAGE = 'This pool\'s gauge is closed and refuses to pay this position\'s rewards: compound and rebalance are not available here, withdraw or exit the position instead'
+export const EXIT_BLOCKED_MESSAGE = 'This pool refuses to take liquidity out of this position, so it cannot be exited here: use Withdraw NFT to move the NFT to your wallet'
 export const CLOSED_GAUGE_MESSAGE = 'This gauge is closed: withdraw or exit the position instead'
 function assertGaugeOpen(ctx) {
+  if (ctx.gaugeRefuses) throw Object.assign(new Error(CLOSED_GAUGE_COMPOUND_MESSAGE), { userFacing: true })
   if (ctx.gaugeClosed) throw Object.assign(new Error(CLOSED_GAUGE_MESSAGE), { userFacing: true })
 }
 
@@ -1670,13 +1855,33 @@ async function loadShadow(ctx, poolData, account) {
   const candidates = [...new Set([rewardToken, ...listed, ...ctx.tokens])]
   const pending = await Promise.all(candidates.map(token => read(gauge, SHADOW_GAUGE_ABI, 'earned', [token, tokenId])))
   const earned = new Map(candidates.map((token, i) => [token, pending[i]]))
+  // Read once: the claim's behavior and the plan of what it pays must agree.
+  const conversion = await shadowConversion(client, ctx.profile.staked.shadow)
   const others = candidates.filter(t => t !== rewardToken && (listed.includes(t) || earned.get(t) > 0n)).sort()
   const rewardTokens = [rewardToken, ...others]
 
   // xSHADOW is claimed converted (to SHADOW), in first place; the other rewards follow in the list's order.
   const rewards = []
-  if (earned.get(rewardToken) > 0n) rewards.push(convertShadowRewards(ctx.profile.staked.shadow, earned.get(rewardToken)))
+  if (earned.get(rewardToken) > 0n) rewards.push(convertShadowRewards(ctx.profile.staked.shadow, earned.get(rewardToken), conversion))
   for (const token of others) rewards.push({ token, amount: earned.get(token) })
+
+  // Every Shadow action through the gauge claims it first. Some closed gauges (isAlive false) revert that claim for the NFT (seen live
+  // 2026-12; the quote API reverts too). The NFT stays with the Sickle, so Withdraw and Exit are built as for a held position, never touching
+  // the gauge (its unpaid rewards stay behind, which the action says before anything is sent); claim, compound and rebalance are refused.
+  if (!(await read(voter, VOTER_ABI, 'isAlive', [gauge]))) {
+    // Only a contract revert says the gauge refuses; a timeout or rate limit says nothing, and the rewards must not be skipped on it.
+    const claimable = await client.simulateContract({ address: gauge, abi: SHADOW_GAUGE_ABI, functionName: 'getReward', args: [tokenId, rewardTokens], account: holderAddress })
+      .then(() => true, error => {
+        if (isContractRevert(error)) return false
+        console.warn('Could not check the gauge:', error)
+        throw Object.assign(new Error(GAUGE_CHECK_FAILED_MESSAGE), { userFacing: true })
+      })
+    if (!claimable) {
+      ctx.staked = false
+      ctx.gaugeRefuses = { gauge, earned: rewardTokens.map(token => ({ token, amount: earned.get(token) ?? 0n })).filter(r => r.amount > 0n) }
+      return
+    }
+  }
 
   ctx.farm = { stakingContract: gauge, poolIndex: 0n }
   ctx.lpFees = false
@@ -1684,18 +1889,29 @@ async function loadShadow(ctx, poolData, account) {
   ctx.rewards = rewards.filter(r => r.amount > 0n)
   ctx.claimData = encodeAbiParameters(
     [{ type: 'tuple', components: [{ name: 'rewardTokens', type: 'address[]' }, { name: 'behavior', type: 'uint8' }] }],
-    [{ rewardTokens, behavior: 0 }],
+    [{ rewardTokens, behavior: conversion.unlocked ? 1 : 0 }],
   )
 }
 
 /**
- * What Shadow's connector turns a pending xSHADOW reward into when it claims: SHADOW at half (rounded up on chain, so this never
- * overstates it). The quote API plans x33 while x33 is unlocked, but the connector pays SHADOW at 50% either way (seen in
- * eth_simulateV1, 2026-12), and a swap of x33 the Sickle never receives reverts.
+ * How the connector pays a claimed xSHADOW (seen in eth_simulateV1, 2026-12): with claim behavior 1 and x33 unlocked, as x33 at 1/ratio()
+ * with no penalty; with behavior 0, as SHADOW at 50% (the quote API plans x33 but sends behavior 0, so its x33 swaps revert).
+ * We send behavior 1 exactly when x33 is unlocked. @returns {Promise<{ unlocked: boolean, ratio?: bigint }>}
+ */
+export async function shadowConversion(client, { x33 }) {
+  const unlocked = await client.readContract({ address: x33, abi: X33_ABI, functionName: 'isUnlocked' })
+  return unlocked ? { unlocked, ratio: await client.readContract({ address: x33, abi: X33_ABI, functionName: 'ratio' }) } : { unlocked }
+}
+
+/**
+ * What a pending xSHADOW amount is paid as, for a conversion read by shadowConversion. Planned amounts never exceed what is received:
+ * x33 uses the quote API's arithmetic (the rate rounded down to 3 decimals), SHADOW at half rounds down.
  * @returns {{ token: string, amount: bigint }}
  */
-export function convertShadowRewards({ shadow }, amount) {
-  return { token: shadow, amount: amount / 2n }
+export function convertShadowRewards({ x33, shadow }, amount, { unlocked, ratio }) {
+  if (!unlocked) return { token: shadow, amount: amount / 2n }
+  const thousandths = BigInt(Math.floor(Math.floor(1 / Number(formatEther(ratio)) * 1000) / 1000 * 1000))
+  return { token: x33, amount: amount * thousandths / 1000n }
 }
 
 // The NFT's holder: the Sickle, which collects the fees and runs the swaps.
