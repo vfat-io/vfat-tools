@@ -43,6 +43,11 @@ const CL_GAUGE_ABI = [{"inputs":[],"stateMutability":"nonpayable","type":"constr
 
   const REWARD_TOKEN = "0x3333b97138D4b086720b5aE8A7844b1345a33333";  // SHADOW
   const REWARD_TOKEN_2 = "0x5050bc082FF4A74Fb6B0B04385dEfdDB114b2424";  // xSHADOW
+  const X33_ADDRESS = "0x3333111a391cc08fa51353e9195526a70b333333";
+  const X33_ABI = [
+    { name: 'isUnlocked', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'bool' }] },
+    { name: 'ratio', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'uint256' }] },
+  ];
 
 async function main() {
     const App = await init_ethers();
@@ -219,6 +224,7 @@ async function main() {
         const stakeTokenTicker = stakeToken.symbol0 + '-' + stakeToken.symbol1;
         return {
           stakingAddress,
+          poolAddress,
           stakeTokenTicker,
           has_sickle_account,
           nftId
@@ -237,28 +243,43 @@ async function main() {
   
       const nftToken = new ethcall.Contract(NFT_TOKEN_ADDRESS, NFT_MANAGER_SHADOW_ABI);
       const clPool = new ethcall.Contract(poolAddress, CL_TOKEN_ABI);
-      const [totalStakedNfts, poolSlot0, poolTickSpacing, decimals0, decimals1] = await App.ethcallProvider.all([
-        nftToken.balanceOf(stakingAddress), clPool.slot0(), clPool.tickSpacing(), token0.decimals(), token1.decimals()
+      const x33 = new ethcall.Contract(X33_ADDRESS, X33_ABI);
+      const [totalStakedNfts, poolSlot0, poolTickSpacing, decimals0, decimals1, x33Unlocked, x33Ratio] = await App.ethcallProvider.all([
+        nftToken.balanceOf(stakingAddress), clPool.slot0(), clPool.tickSpacing(), token0.decimals(), token1.decimals(), x33.isUnlocked(), x33.ratio()
       ]);
 
-      // Gauges pay several tokens (SHADOW, xSHADOW, wS, ...) and the SDK harvest claims all of
-      // them, routing xSHADOW through x33 (no exit penalty), so value xSHADOW at the SHADOW price.
+      // Gauges pay several tokens (SHADOW, xSHADOW, wS, ...) and the harvest claims all of them. The claim converts xSHADOW:
+      // locally built actions claim it as x33 while x33 is unlocked (no penalty, behavior 1) and as SHADOW at 50% otherwise
+      // (behavior 0). The quote API (?api=true) plans x33 but always sends behavior 0, so its claims pay SHADOW at 50%.
       const [gaugeRewardTokens] = await App.ethcallProvider.all([STAKING_POOL.getRewardTokens()]);
       const rewardCalls = gaugeRewardTokens.flatMap(t => {
         const erc20 = new ethcall.Contract(t, ERC20_ABI);
         return [STAKING_POOL.earned(t, nftId), erc20.symbol(), erc20.decimals()];
       });
       const rewardResults = await App.ethcallProvider.all(rewardCalls);
-      const pendingRewards = [];
-      let pendingRewardsUsd = 0;
+      const pendingRewards = [], paidRewards = [], apiPaidRewards = [];
       for (let r = 0; r < gaugeRewardTokens.length; r++) {
         const [raw, symbol, decimals] = rewardResults.slice(r * 3, r * 3 + 3);
         if (raw <= 0) continue;
         const amount = raw / 10 ** decimals;
-        const priceToken = gaugeRewardTokens[r].toLowerCase() === REWARD_TOKEN_2.toLowerCase() ? REWARD_TOKEN : gaugeRewardTokens[r];
-        pendingRewardsUsd += amount * (getParameterCaseInsensitive(prices, priceToken)?.usd || 0);
+        const isXShadow = gaugeRewardTokens[r].toLowerCase() === REWARD_TOKEN_2.toLowerCase();
+        const shadowPrice = getParameterCaseInsensitive(prices, REWARD_TOKEN)?.usd || 0;
+        const price = getParameterCaseInsensitive(prices, gaugeRewardTokens[r])?.usd || 0;
+        // paid: what each claim leaves in the wallet. apiPaid: what the quote API's claim pays (xSHADOW as SHADOW at 50%).
+        if (isXShadow) {
+          const x33Amount = amount / (Number(x33Ratio) / 1e18);
+          const x33Price = getParameterCaseInsensitive(prices, X33_ADDRESS)?.usd || shadowPrice * Number(x33Ratio) / 1e18;
+          paidRewards.push(x33Unlocked ? { symbol: 'x33', amount: x33Amount, usd: x33Amount * x33Price } : { symbol: 'SHADOW', amount: amount / 2, usd: amount / 2 * shadowPrice });
+          apiPaidRewards.push({ symbol: 'SHADOW', amount: amount / 2, usd: amount / 2 * shadowPrice });
+        } else {
+          paidRewards.push({ symbol, amount, usd: amount * price });
+          apiPaidRewards.push({ symbol, amount, usd: amount * price });
+        }
         pendingRewards.push({ symbol, amount });
       }
+      const sumUsd = list => list.reduce((sum, r) => sum + r.usd, 0);
+      const pendingRewardsUsd = sumUsd(paidRewards);
+      const apiPendingRewardsUsd = sumUsd(apiPaidRewards);
 
       let amount0 = 0, amount1 = 0;
       if (window.UniswapV3?.calculateUserLiquidity) {
@@ -301,7 +322,11 @@ async function main() {
         currentTick: poolSlot0.tick,
         poolTickSpacing,
         pendingRewards,
-        pendingRewardsUsd
+        x33Unlocked,
+        paidRewards,
+        pendingRewardsUsd,
+        apiPaidRewards,
+        apiPendingRewardsUsd
       }
   }
   
@@ -315,7 +340,11 @@ async function main() {
       }
       _print(`<a target="_blank" href="https://sonicscan.org/address/${info.stakingAddress}#code">Sonic Scan</a>`);
       if(info.has_sickle_account){
-        _print_link(`Withdraw NFT ID: ${info.nftId}`, sickle_nft_manager_unstake)
+        // The page's strategy contract (NFT_FARM_STRATEGY_ADDRESS) is no longer whitelisted in the SickleRegistry, so its Withdraw reverts:
+        // where the local builder supports the position, it goes through that.
+        const heldPoolData = { stakingAddress: info.poolAddress, poolAddress: info.poolAddress, nftManagerAddress: NFT_TOKEN_ADDRESS }
+        const builtLocally = !!window.SickleLocal?.canBuildLocally(146, heldPoolData)
+        _print_link(`Withdraw NFT ID: ${info.nftId}`, builtLocally ? () => window.SickleLocal.withdraw.withdrawNft(heldPoolData, info.nftId) : sickle_nft_manager_unstake)
       }
       _print("");
     }else{
@@ -341,10 +370,14 @@ async function main() {
         nftManagerAddress: NFT_TOKEN_ADDRESS,
         tickSpacing: Number(info.poolTickSpacing)
       };
-      const rewardLabel = `${info.pendingRewards.map(r => `${fmt(r.amount)} ${r.symbol}`).join(' + ')} ≈ $${formatMoney(info.pendingRewardsUsd)}`;
+      // The quote API's claims (?api=true) pay xSHADOW as SHADOW at 50% (see loadClSynthetixPoolInfo)
+      const rewardLabel = `${info.apiPaidRewards.map(r => `${fmt(r.amount)} ${r.symbol}`).join(' + ')} ≈ $${formatMoney(info.apiPendingRewardsUsd)}`;
+      // The page's strategy contracts (NFT_FARM_STRATEGY_ADDRESS, FARM_STRATEGY_ADDRESS) are no longer whitelisted in the SickleRegistry, so
+      // their Withdraw and Claim transactions revert: where the local builder supports the position, those two go through it.
+      const builtLocally = !!window.SickleLocal?.canBuildLocally(146, poolData)
       if(info.has_sickle_account){
         _print(`Nft ID: ${info.nftId} (${fmt(info.amount0)} ${info.token0Symbol} + ${fmt(info.amount1)} ${info.token1Symbol})`)
-        _print_link(`Withdraw NFT ID: ${info.nftId}`, sickle_unstake)
+        _print_link(`Withdraw NFT ID: ${info.nftId}`, builtLocally ? () => window.SickleLocal.withdraw.withdrawNft(poolData, info.nftId) : sickle_unstake)
       }
       if(sdk){
         // Exiting also claims the gauge rewards. Matching tokens arrive merged, and xSHADOW is
@@ -361,7 +394,10 @@ async function main() {
         _print_link(`Exit to S`, async () => window.Sickle.withdraw.withdrawToToken(poolData, info.nftId))
       }
       if(info.has_sickle_account){
-        _print_link(`Claim rewards, NFT ID: ${info.nftId} ${info.earned.toFixed(6)} (xSHADOW)`, sickle_claim)
+        // Without the SDK the local links below list the claim (and pay what the label there says); with it, this link goes through the local build
+        if(!(builtLocally && !window.Sickle)){
+          _print_link(`Claim rewards, NFT ID: ${info.nftId} ${info.earned.toFixed(6)} (xSHADOW)`, builtLocally ? () => window.SickleLocal.harvest.harvestToUnderlying(poolData, info.nftId) : sickle_claim)
+        }
         if(sdk){
           if(info.pendingRewards.length > 0){
             _print_link(`Claim Rewards to S (${rewardLabel})`, async () => window.Sickle.harvest.harvest(poolData, info.nftId))
@@ -370,6 +406,34 @@ async function main() {
           _print_link(`Rebalance ${isInRange ? '✅ In Range' : '⚠️ Out of Range'}`, async () => window.Sickle.rebalance.rebalance(poolData, info.nftId, info.tickLower, info.tickUpper, info.currentTick))
           if(info.pendingRewards.length > 0){
             _print_link(`Compound (${rewardLabel})`, async () => window.Sickle.compound.compound(poolData, info.nftId))
+          }
+        }
+        // Without ?api=true (no Sickle SDK): the actions built locally, without the quote API
+        if(window.SickleLocal){
+          const isInRange = info.currentTick >= info.tickLower && info.currentTick < info.tickUpper;
+          const hasRewards = info.pendingRewards.length > 0;
+          // The labels name what arrives: xSHADOW as x33 while x33 is unlocked, else as SHADOW at 50%; matching tokens are merged
+          const mergeLabel = (extra) => {
+            const merged = new Map(extra);
+            for (const r of info.paidRewards) merged.set(r.symbol, (merged.get(r.symbol) || 0) + r.amount);
+            return [...merged].map(([symbol, amount]) => `${fmt(amount)} ${symbol}`).join(' + ');
+          };
+          const paidLabel = `${mergeLabel([])} ≈ $${formatMoney(info.pendingRewardsUsd)}`;
+          const penaltyNote = info.x33Unlocked ? '' : ', xSHADOW is paid as SHADOW at 50%';
+          for (const link of window.SickleLocal.localLinks(146, poolData, info.nftId, {
+            hasLiquidity: info.amount0 > 0 || info.amount1 > 0,
+            hasRewards,
+            range: { tickLower: info.tickLower, tickUpper: info.tickUpper, currentTick: info.currentTick },
+            labels: {
+              exitUnderlying: `Exit to Underlying (${mergeLabel([[info.token0Symbol, info.amount0], [info.token1Symbol, info.amount1]])}${hasRewards ? penaltyNote : ''})`,
+              exitToken: `Exit to S`,
+              claimUnderlying: `Claim Rewards to Underlying (${paidLabel})`,
+              claimToken: `Claim Rewards to S (${paidLabel})`,
+              rebalance: `Rebalance ${isInRange ? '✅ In Range' : '⚠️ Out of Range'}`,
+              compound: `Compound (${paidLabel})`,
+            },
+          })) {
+            _print_link(link.label, link.run)
           }
         }
       }else{

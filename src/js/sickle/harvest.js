@@ -4,8 +4,10 @@
  * Claims accrued fees from an NFT position, as-is or swapped to a target token
  */
 
-import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId } from './utils.js'
+import { OperationType, describeError, getNativeTokenSymbol, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId, notifyUser } from './utils.js'
 import { canBuildLocally, canSwapLocallyFor, buildClaimToUnderlying, buildHarvestToToken } from './builder.js'
+import { isNftStrategyWhitelisted } from './whitelist.js'
+import { confirmWithSummary } from './swap-summary.js'
 
 export const NATIVE_TOKEN = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE'
 
@@ -50,29 +52,40 @@ export async function harvest(poolData, nftId, tokenAddress) {
     console.log('💰 Harvesting NFT #' + nftId)
 
     const toUnderlying = tokenAddress === UNDERLYING
-    const confirmMessage = `Claim rewards for NFT #${nftId}?
+    const question = `Claim rewards for NFT #${nftId}?`
+    const proceedLine = 'Proceed?'
+    const askFirst = () => confirm(`${question}
 
 ${toUnderlying ? 'Fees will be sent as-is, without swapping.' : 'Fees will be swapped to the native token.'}
 
-Proceed?`
+${proceedLine}`)
 
-    if (!confirm(confirmMessage)) {
+    let callData
+    const strategyCurrent = await isNftStrategyWhitelisted(chainId, provider)
+    // A claim to ONE token built locally is built first and confirmed with the numbers (amount, swap loss); the rest ask first, as before.
+    const swapsLocally = strategyCurrent && !toUnderlying && canSwapLocallyFor(chainId, poolData)
+    const localBuild = !strategyCurrent ? null
+      : toUnderlying && canBuildLocally(chainId, poolData)
+      ? () => buildClaimToUnderlying({ chainId, poolData, nftId, provider, account: walletAddress, onNotice: notifyUser })
+      : swapsLocally
+      ? () => buildHarvestToToken({ chainId, poolData, nftId, provider, tokenOut: tokenAddress || NATIVE_TOKEN, account: walletAddress, onNotice: notifyUser })
+      : null
+    if (!swapsLocally && !askFirst()) {
       console.log('Harvest cancelled by user')
       return
     }
-
-    let callData
-    const localBuild = toUnderlying && canBuildLocally(chainId, poolData)
-      ? () => buildClaimToUnderlying({ chainId, poolData, nftId, provider })
-      : !toUnderlying && canSwapLocallyFor(chainId, poolData)
-      ? () => buildHarvestToToken({ chainId, poolData, nftId, provider, tokenOut: tokenAddress || NATIVE_TOKEN })
-      : null
     if (localBuild) {
       try {
         callData = await localBuild()
       } catch (error) {
-        if (!window.Sickle?.NftPool) throw error
+        if (error?.userFacing || !window.Sickle?.NftPool) throw error
         console.warn('Local harvest build failed, falling back to the Sickle SDK:', error)
+      }
+    }
+    if (swapsLocally) {
+      if (callData ? !confirmWithSummary(question, proceedLine, callData, getNativeTokenSymbol(chainId)) : !askFirst()) {
+        console.log('Harvest cancelled by user')
+        return
       }
     }
     if (!callData) callData = await sdkHarvestCallData(poolData, chainId, nftId, tokenAddress, walletAddress)

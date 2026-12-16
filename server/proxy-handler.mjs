@@ -57,6 +57,58 @@ const UINT_RE = /^[1-9][0-9]{0,76}$/u
 const MAX_SLIPPAGE_BPS = 500
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 15000
 
+// KyberSwap answers 403/429 (x-ratelimit-limit 20 per 10 s) and sometimes 5xx under load; the same call
+// succeeds moments later. One swap-quote request may retry at most SWAP_MAX_RETRIES times in total (routes and
+// route/build share the budget), waiting at most SWAP_MAX_WAIT_MS in total and SWAP_MAX_DELAY_MS per wait. The
+// browser gives up after 20 s (SWAP_QUOTE_TIMEOUT_MS in src/js/sickle/swap.js), so no backoff starts once the
+// request is older than SWAP_RETRY_DEADLINE_MS.
+const SWAP_MAX_RETRIES = 3
+const SWAP_MAX_WAIT_MS = 6000
+const SWAP_MAX_DELAY_MS = 3000
+const SWAP_BASE_DELAY_MS = 500
+const SWAP_RETRY_DEADLINE_MS = 12000
+const SWAP_BUSY_MESSAGE = 'Swap service is busy, please try again'
+
+function isTransientStatus(status) {
+  return status === 403 || status === 429 || status >= 500
+}
+
+// Seconds from retry-after / x-ratelimit-reset-after, as ms; null when absent or not a number.
+function upstreamDelayHintMs(resp) {
+  for (const name of ['retry-after', 'x-ratelimit-reset-after']) {
+    const raw = resp?.headers?.get?.(name)
+    if (raw == null || raw.trim() === '') continue
+    const v = Number(raw)
+    if (Number.isFinite(v) && v >= 0) return v * 1000
+  }
+  return null
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason || Object.assign(new Error('Client disconnected'), { name: 'AbortError' }))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason || Object.assign(new Error('Client disconnected'), { name: 'AbortError' }))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+// Merkl rewards, for claiming a Sickle's pending Merkl rewards without vfat's backend.
+const MERKL_API_URL = 'https://api.merkl.xyz/v4/users'
+const MERKL_MAX_BYTES = 2 * 1024 * 1024
+const MERKL_CHAIN_ID_RE = /^[1-9][0-9]{0,18}$/u
+const MERKL_UINT_RE = /^(?:0|[1-9][0-9]{0,77})$/u
+const MERKL_PROOF_RE = /^0x[0-9a-fA-F]{64}$/u
+
 const ALLOWED = new Set([
   // What we currently need for base_uniswap_v4.js
   'account:tokennfttx',
@@ -134,6 +186,9 @@ export function createProxyHandler(options = {}) {
   const positionsApiKey = env.POSITIONS_API_KEY || ''
   const alchemyApiKey = env.ALCHEMY_API_KEY || ''
   const kyberClientId = env.KYBER_CLIENT_ID || 'vfat-tools'
+  const merklApiKey = env.MERKL_API_KEY || ''
+  const sleep = options.sleep || sleepAbortable
+  const random = options.random || Math.random
 
   async function fetchUpstream(clientAbort, targetUrl, init = {}, readMode = 'json') {
     if (clientAbort.signal.aborted) {
@@ -325,7 +380,7 @@ export function createProxyHandler(options = {}) {
       // Swap route + calldata for one Sickle swap, via KyberSwap (routes, then route/build).
       // The swap runs from the Sickle, so it is both sender and recipient.
       // Example:
-      //   /api/swap-quote?chainid=42161&tokenIn=0x...&tokenOut=0x...&amountIn=1000&sender=0x...&slippageBps=50
+      //   /api/swap-quote?chainid=42161&tokenIn=0x...&tokenOut=0x...&amountIn=1000&sender=0x...&slippageBps=50[&excludedPools=0x..,0x..]
       // Response: { aggregator, router, tokenIn, tokenOut, amountIn, amountOut, minAmountOut,
       //             amountInUsd, amountOutUsd, data, hops: [{ pool, tokenIn, tokenOut, swapAmount }] }
       if (url.pathname === '/api/swap-quote') {
@@ -357,44 +412,77 @@ export function createProxyHandler(options = {}) {
           return
         }
 
+        // Pools the route must avoid (e.g. the one a rebalance is about to drain): up to 10 pool addresses.
+        const excludedPools = (q.get('excludedPools') || '').split(',').filter(Boolean)
+        if (excludedPools.length > 10 || !excludedPools.every(a => ADDRESS_RE.test(a))) {
+          sendJson(res, 400, { error: 'excludedPools must be up to 10 comma-separated 0x-prefixed 20-byte addresses' })
+          return
+        }
+
         const headers = { accept: 'application/json', 'x-client-id': kyberClientId }
+        // One call to Kyber, retried while it answers with a transient status (see SWAP_MAX_RETRIES).
+        // Returns the last answer; `transient` is set when it is still a transient failure.
+        const startedAt = Date.now()
+        let retriesLeft = SWAP_MAX_RETRIES
+        let waitLeftMs = SWAP_MAX_WAIT_MS
+        const kyberCall = async (targetUrl, init) => {
+          for (;;) {
+            const answer = await fetchUpstream(clientAbort, targetUrl, init, 'json')
+            if (!isTransientStatus(answer.resp.status)) return answer
+            const hint = upstreamDelayHintMs(answer.resp)
+            const backoff = SWAP_BASE_DELAY_MS * 2 ** (SWAP_MAX_RETRIES - retriesLeft)
+            const delay = Math.min(
+              (hint ?? backoff) + Math.floor(random() * 250),
+              SWAP_MAX_DELAY_MS,
+              waitLeftMs
+            )
+            if (retriesLeft <= 0 || delay <= 0 || Date.now() - startedAt + delay > SWAP_RETRY_DEADLINE_MS) {
+              return { ...answer, transient: true }
+            }
+            retriesLeft--
+            waitLeftMs -= delay
+            await sleep(delay, clientAbort.signal)
+          }
+        }
         // A route can go stale between routes and route/build ("quoted amount is smaller than estimated"),
         // so a failed build re-fetches the routes and builds again, up to 2 extra attempts.
         const routes = new URL(`${KYBER_API_URL}/${slug}/api/v1/routes`)
         routes.searchParams.set('tokenIn', tokenIn)
         routes.searchParams.set('tokenOut', tokenOut)
         routes.searchParams.set('amountIn', amountIn)
+        if (excludedPools.length > 0) routes.searchParams.set('excludedPools', excludedPools.join(','))
         let routeSummary
         let built
         for (let attempt = 0; attempt < 3; attempt++) {
           if (clientAbort.signal.aborted || res.destroyed) return
-          const { resp: routesResp, json: routesJson } = await fetchUpstream(
-            clientAbort,
-            routes.toString(),
-            { headers },
-            'json'
-          )
+          const { resp: routesResp, json: routesJson, transient: routesBusy } = await kyberCall(routes.toString(), { headers })
+          if (routesBusy) {
+            sendJson(res, 503, { error: SWAP_BUSY_MESSAGE, code: 'BUSY' })
+            return
+          }
           routeSummary = routesJson?.data?.routeSummary
           if (!routesResp.ok || !routeSummary) {
-            sendJson(res, 502, { error: `No swap route (${routesJson?.message || routesResp.status})` })
+            sendJson(res, 502, { error: `No swap route (${routesJson?.message || routesResp.status})`, code: 'NO_ROUTE' })
             return
           }
 
           if (clientAbort.signal.aborted || res.destroyed) return
-          const { resp: buildResp, json: buildJson } = await fetchUpstream(
-            clientAbort,
+          const { resp: buildResp, json: buildJson, transient: buildBusy } = await kyberCall(
             `${KYBER_API_URL}/${slug}/api/v1/route/build`,
             {
               method: 'POST',
               headers: { ...headers, 'content-type': 'application/json' },
               body: JSON.stringify({ routeSummary, sender, recipient: sender, slippageTolerance: slippageBps }),
-            },
-            'json'
+            }
           )
+          if (buildBusy) {
+            sendJson(res, 503, { error: SWAP_BUSY_MESSAGE, code: 'BUSY' })
+            return
+          }
           built = buildJson?.data
           if (buildResp.ok && built?.data && built?.routerAddress) break
           if (attempt === 2) {
-            sendJson(res, 502, { error: `Swap build failed (${buildJson?.message || buildResp.status})` })
+            sendJson(res, 502, { error: `Swap build failed (${buildJson?.message || buildResp.status})`, code: 'BUILD_FAILED' })
             return
           }
         }
@@ -424,6 +512,83 @@ export function createProxyHandler(options = {}) {
           data: built.data,
           hops: (routeSummary.route || []).flat().map(h => ({ pool: h.pool, tokenIn: h.tokenIn, tokenOut: h.tokenOut, swapAmount: h.swapAmount })),
         })
+        return
+      }
+
+      // Merkl rewards (merkle claim proofs) of one address on one chain. Read-only, never cached:
+      // proofs change whenever Merkl rotates its root.
+      // Example:
+      //   /api/merkl-rewards?chainid=10&address=0x<sickle>
+      // Response: { rewards: [{ token, amount, proofs }] }. `amount` is the CUMULATIVE amount of the
+      // merkle leaf (what Distributor.claim takes as `amount`), not the pending part: the contract pays
+      // out amount minus what it has already paid. Zero amounts are dropped; upstream order is kept.
+      // Any malformed upstream entry fails the whole request with 502.
+      if (url.pathname === '/api/merkl-rewards') {
+        const q = url.searchParams
+        const chainid = String(q.get('chainid') || '').trim()
+        // A positive decimal integer that is also one of the Sickle swap chains (KYBER_CHAINS).
+        if (!MERKL_CHAIN_ID_RE.test(chainid) || !KYBER_CHAINS.has(chainid)) {
+          sendJson(res, 400, { error: `Unsupported chainid: ${chainid}` })
+          return
+        }
+        const address = String(q.get('address') || '')
+        if (!ADDRESS_RE.test(address)) {
+          sendJson(res, 400, { error: 'address must be a 0x-prefixed 20-byte address' })
+          return
+        }
+
+        const headers = { accept: 'application/json' }
+        if (merklApiKey) headers['x-api-key'] = merklApiKey
+        const upstream = new URL(`${MERKL_API_URL}/${address}/rewards`)
+        upstream.searchParams.set('chainId', chainid)
+        const bad = message => sendJson(res, 502, { error: message })
+        let upstreamResp, text, json
+        try {
+          ;({ resp: upstreamResp, text, json } = await fetchUpstream(
+            clientAbort,
+            upstream.toString(),
+            { method: 'GET', headers },
+            'json'
+          ))
+        } catch (e) {
+          // Timeouts and client aborts keep the handler-wide 504 / silent handling.
+          if (isTimeoutOrAbortError(e)) throw e
+          bad('Merkl upstream unreachable')
+          return
+        }
+        if (!upstreamResp.ok) {
+          bad(`Merkl upstream error (${upstreamResp.status})`)
+          return
+        }
+        if ((text || '').length > MERKL_MAX_BYTES || !Array.isArray(json)) {
+          bad('Merkl upstream returned an unexpected response')
+          return
+        }
+
+        const rewards = []
+        for (const entry of json) {
+          const entryChainId = entry?.chain?.id
+          if (entryChainId === undefined || entryChainId === null || !Array.isArray(entry.rewards)) {
+            bad('Merkl upstream returned a malformed entry')
+            return
+          }
+          if (String(entryChainId) !== chainid) continue
+          for (const r of entry.rewards) {
+            const token = r?.token?.address
+            const proofs = r?.proofs
+            if (
+              !ADDRESS_RE.test(token) ||
+              typeof r.amount !== 'string' || !MERKL_UINT_RE.test(r.amount) ||
+              !Array.isArray(proofs) || !proofs.every(p => typeof p === 'string' && MERKL_PROOF_RE.test(p))
+            ) {
+              bad('Merkl upstream returned a malformed reward')
+              return
+            }
+            if (BigInt(r.amount) === 0n) continue
+            rewards.push({ token, amount: r.amount, proofs })
+          }
+        }
+        sendJson(res, 200, { rewards })
         return
       }
 

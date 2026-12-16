@@ -464,6 +464,11 @@ async function printAerodromeClPool(App, info, chain="eth", customURLs) {
       }
     }
 
+    // The page's own strategy contract (NFT_FARM_STRATEGY_ADDRESS) is no longer whitelisted in the SickleRegistry, so its Withdraw and Claim
+    // transactions revert: where the local builder supports the position, those two go through it.
+    const localPoolData = { stakingAddress: info.stakingAddress, poolAddress: info.stakeTokenAddress, nftManagerAddress: info.nftManagerAddress ?? NFT_TOKEN_ADDRESS, tickSpacing: Number(info.poolTickSpacing) || 1 }
+    const builtLocally = !!window.SickleLocal?.canBuildLocally(8453, localPoolData)
+
     for (const [index, position] of info.nftPositions.entries() || []) {
       _print(`|    `)
       _print(`|- Nft ID: ${position.nftId} (${position.amount0.toFixed(4)} ${info.token0Symbol} - ${position.amount1.toFixed(4)} ${info.token1Symbol})`);
@@ -475,7 +480,7 @@ async function printAerodromeClPool(App, info, chain="eth", customURLs) {
         earningsUsd = earnings * info.rewardTokenPrice
       if (info.has_sickle_account) {
         index < info.nftPositions.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
-        _print_link(`Withdraw NFT`, () => sickle_unstake(position.nftId))
+        _print_link(`Withdraw NFT`, () => builtLocally ? window.SickleLocal.withdraw.withdrawNft(localPoolData, position.nftId) : sickle_unstake(position.nftId))
         
         if(window.Sickle){
           index < info.nftPositions.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
@@ -487,7 +492,7 @@ async function printAerodromeClPool(App, info, chain="eth", customURLs) {
         index < info.nftPositions.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
         _print_link(
           `Claim rewards, ${earnings.toFixed(6)} ($${formatMoney(earningsUsd)})`,
-          () => sickle_claim(info.userStakedNfts[earningsIndex])
+          () => builtLocally ? window.SickleLocal.harvest.harvestToUnderlying(localPoolData, info.userStakedNfts[earningsIndex]) : sickle_claim(info.userStakedNfts[earningsIndex])
         )
         if (window.Sickle && earnings > 0) {
           index < info.nftPositions.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
@@ -507,6 +512,29 @@ async function printAerodromeClPool(App, info, chain="eth", customURLs) {
           }
             index < info.nftPositions.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
             _print_link(`Compound, ${earnings.toFixed(6)} ($${formatMoney(earningsUsd)})`, () => sickle_compound(position.nftId))
+          }
+        }
+        // Without ?api=true (no Sickle SDK): the actions built locally, without the quote API
+        if (window.SickleLocal) {
+          const bounds = position
+          const hasRange = bounds?.tickLower !== undefined && bounds?.tickUpper !== undefined && info.poolSlot0
+          const inRange = hasRange && info.poolSlot0.tick >= bounds.tickLower && info.poolSlot0.tick < bounds.tickUpper
+          const rewardsText = `${earnings.toFixed(6)} ($${formatMoney(earningsUsd)})`
+          const localLinks = window.SickleLocal.localLinks(8453, localPoolData, position.nftId, {
+            hasLiquidity: position.amount0 > 0 || position.amount1 > 0,
+            hasRewards: earnings > 0,
+            range: hasRange ? { tickLower: bounds.tickLower, tickUpper: bounds.tickUpper, currentTick: info.poolSlot0.tick } : undefined,
+            labels: {
+              exitUnderlying: `Exit to Underlying (${position.amount0.toFixed(4)} ${info.token0Symbol} + ${position.amount1.toFixed(4)} ${info.token1Symbol})`,
+              exitToken: `Exit to 'ETH'`,
+              claimToken: `Claim Rewards to ETH, ${rewardsText}`,
+              rebalance: `Rebalance (${inRange ? '✅ In Range' : '⚠️ Out of Range'})`,
+              compound: `Compound, ${rewardsText}`,
+            },
+          })
+          for (const link of localLinks) {
+            index < info.nftPositions.length -1 ? _print_inline(`|    `) : _print_inline(`     `)
+            _print_link(link.label, link.run)
           }
         }
       } else {
