@@ -57,6 +57,10 @@ function manager () {
   }
 }
 
+// Block hashes of a test chain; a replaced block gets another hash.
+const hashOf = (number, fork) => ethers.utils.keccak256(coder.encode(['uint256', 'uint256'], [number, fork || 0]))
+const at = number => ({ number, hash: hashOf(number) })
+
 function depositLog (hook, poolId, tickLower, tickUpper, blockNumber) {
   return { address: hook, blockNumber, data: '0x', topics: [fables.depositedTopic, ethers.utils.hexZeroPad('0x01', 32), fables.rangeId(poolId, tickLower, tickUpper)] }
 }
@@ -93,6 +97,19 @@ test('exhaustive search finds every hook range among shared ticks and other owne
   assert.deepEqual(found.map(range => [range.tickLower, range.tickUpper, Number(range.liquidity)]), hookRanges.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]))
   await assert.rejects(fables.exhaustiveRanges({ pool, extsload: slots => pm.extsload(slots), budget: 2 }), /exceeds 2 reads/)
   assert.deepEqual(await fables.exhaustiveRanges({ pool: poolFor(hookB, 10), extsload: slots => pm.extsload(slots) }), [])
+})
+
+test('a pool too large to search is given up on without pairing every tick', async () => {
+  const pool = poolFor(hookA, 10)
+  const pm = manager()
+  // 2,000 other positions, every lower tick below every upper tick: four
+  // million possible pairs, none of them a Fables range.
+  for (let index = 0; index < 2000; index += 1) pm.add(pool, positionManager, -40000 + index * 10, 20000 + index * 10, 1000 + index, index + 1)
+  const tickReads = pm.reads
+  const started = Date.now()
+  await assert.rejects(fables.exhaustiveRanges({ pool, extsload: slots => pm.extsload(slots), budget: 2500 }), /exceeds 2500 reads/)
+  assert.ok(Date.now() - started < 3000)
+  assert.ok(pm.reads - tickReads <= fables.bitmapWords(10).length + 4000 + 2500)
 })
 
 test('log reads stay within one address, one topic and 10,000,000 blocks, and split on refusals', async () => {
@@ -140,8 +157,11 @@ function discoveryFixture () {
       io.filters.push(filter)
       return logs.filter(log => log.address.toLowerCase() === filter.address.toLowerCase() && log.topics[0] === filter.topics[0] && log.blockNumber >= filter.fromBlock && log.blockNumber <= filter.toBlock)
     },
-    extsload: slots => pm.extsload(slots),
-    async rangeKeys (hook, ids) { io.keyReads = (io.keyReads || 0) + ids.length; return ids.map(id => keyOf.get(id) || { exists: false }) }
+    pinned: new Set(),
+    extsload (slots, blockHash) { io.pinned.add(blockHash); return pm.extsload(slots) },
+    async rangeKeys (hook, ids) { io.keyReads = (io.keyReads || 0) + ids.length; return ids.map(id => keyOf.get(id) || { exists: false }) },
+    chain: new Map(),
+    async blockHash (number) { return io.chain.get(number) || hashOf(number) }
   }
   return { poolA, poolB, pm, io, logs, remember }
 }
@@ -155,7 +175,7 @@ test('discovery joins the checkpoint, later deposits and live state', async () =
   remember(poolB, -600, 600); logs.push(depositLog(hookB, poolB.id, -600, 600, 1700))
   // A deposit before the checkpoint is not read again.
   logs.push(depositLog(hookA, poolA.id, -200, 200, 500))
-  const result = await fables.discoverRanges({ pools: [poolA, poolB], head: 2000, checkpoints: [seed, null], io })
+  const result = await fables.discoverRanges({ pools: [poolA, poolB], head: at(2000), checkpoints: [seed, null], io })
   const a = result.pools.get(poolA.id); const b = result.pools.get(poolB.id)
   assert.ok(a.ok && b.ok)
   // [-50, 50] is in the checkpoint but has since been emptied; [-200, 200] was
@@ -165,14 +185,50 @@ test('discovery joins the checkpoint, later deposits and live state', async () =
   assert.deepEqual(b.ranges.map(range => [range.tickLower, range.tickUpper]), [[-600, 600]])
   assert.equal(io.keyReads, 2)
   assert.ok(io.filters.every(filter => filter.fromBlock === 1000 + 1 - 64 && filter.toBlock === 2000))
-  assert.deepEqual(result.checkpoint, { block: 2000, pools: { [poolA.id]: [[-100, 100], [-20, 40]], [poolB.id]: [[-600, 600]] } })
+  // Every state read is pinned to the head block, and the result records it.
+  assert.deepEqual([...io.pinned], [hashOf(2000)])
+  assert.deepEqual(result.checkpoint, { block: 2000, hash: hashOf(2000), pools: { [poolA.id]: [[-100, 100], [-20, 40]], [poolB.id]: [[-600, 600]] } })
+})
+
+test('a pool the registry left out is not carried into a newer checkpoint', async () => {
+  const { poolA, poolB, pm, io, logs, remember } = discoveryFixture()
+  const seed = { block: 1000, pools: { [poolA.id]: [[-100, 100], [-200, 200]], [poolB.id]: [[-600, 600]] } }
+  // Pool A gets a new range while only pool B is listed.
+  pm.add(poolA, hookA, -20, 40, 11); remember(poolA, -20, 40)
+  logs.push(depositLog(hookA, poolA.id, -20, 40, 1100))
+  const first = await fables.discoverRanges({ pools: [poolB], head: at(1300), checkpoints: [seed], io })
+  assert.deepEqual(Object.keys(first.checkpoint.pools), [poolB.id])
+  // When pool A is listed again it starts from the checkpoint that covered it.
+  const second = await fables.discoverRanges({ pools: [poolA, poolB], head: at(1450), checkpoints: [seed, first.checkpoint], io })
+  assert.equal(second.pools.get(poolA.id).ok, true)
+  assert.deepEqual(second.pools.get(poolA.id).ranges.map(range => [range.tickLower, range.tickUpper]), [[-200, 200], [-100, 100], [-20, 40]])
+  assert.deepEqual(second.pools.get(poolB.id).ranges.map(range => [range.tickLower, range.tickUpper]), [[-600, 600]])
+})
+
+test('a saved checkpoint whose block was replaced is not used', async () => {
+  const { poolA, poolB, io } = discoveryFixture()
+  const seed = { block: 1000, pools: { [poolA.id]: [[-100, 100], [-200, 200]], [poolB.id]: [[-600, 600]] } }
+  // Saved after a withdrawal from [-100, 100] on block 1500, which the chain
+  // then replaced with a block without it: the range still holds liquidity.
+  const saved = { block: 1500, hash: hashOf(1500, 1), pools: { [poolA.id]: [[-200, 200]], [poolB.id]: [[-600, 600]] } }
+  const live = [[-200, 200], [-100, 100]]
+  const ranges = result => result.pools.get(poolA.id).ranges.map(range => [range.tickLower, range.tickUpper])
+  const cold = await fables.discoverRanges({ pools: [poolA, poolB], head: at(1501), checkpoints: [seed], io })
+  const warm = await fables.discoverRanges({ pools: [poolA, poolB], head: at(1501), checkpoints: [seed, saved], io })
+  assert.deepEqual(ranges(cold), live)
+  assert.deepEqual(ranges(warm), live)
+  assert.equal(warm.checkpoint.block, 1501)
+  // While its block is still on the chain, the saved copy is used as is.
+  io.chain.set(1500, hashOf(1500, 1))
+  const trusted = await fables.discoverRanges({ pools: [poolA, poolB], head: at(1501), checkpoints: [seed, saved], io })
+  assert.deepEqual(ranges(trusted), [[-200, 200]])
 })
 
 test('a newer browser copy replaces the shipped checkpoint, and an uncovered pool is read from state', async () => {
   const { poolA, poolB, io } = discoveryFixture()
   const seed = { block: 1000, pools: { [poolA.id]: [] } }
   const cached = { block: 1900, pools: { [poolA.id]: [[-100, 100]] } }
-  const result = await fables.discoverRanges({ pools: [poolA, poolB], head: 2000, checkpoints: [seed, cached], io, budget: 1000 })
+  const result = await fables.discoverRanges({ pools: [poolA, poolB], head: at(2000), checkpoints: [seed, cached], io, budget: 1000 })
   assert.deepEqual(result.pools.get(poolA.id).ranges.map(range => [range.tickLower, range.tickUpper]), [[-100, 100]])
   assert.deepEqual(result.pools.get(poolB.id).ranges.map(range => [range.tickLower, range.tickUpper]), [[-600, 600]])
   assert.ok(io.filters.every(filter => filter.fromBlock === 1900 + 1 - 64))
@@ -183,7 +239,7 @@ test('a hook whose logs cannot be read leaves its pools unread and no checkpoint
   const getLogs = io.getLogs
   io.getLogs = async filter => { if (filter.address.toLowerCase() === hookB.toLowerCase()) throw new Error('Failed to fetch'); return getLogs(filter) }
   const seed = { block: 1000, pools: { [poolA.id]: [[-100, 100]], [poolB.id]: [[-600, 600]] } }
-  const result = await fables.discoverRanges({ pools: [poolA, poolB], head: 2000, checkpoints: [seed], io })
+  const result = await fables.discoverRanges({ pools: [poolA, poolB], head: at(2000), checkpoints: [seed], io })
   assert.equal(result.pools.get(poolA.id).ok, true)
   assert.equal(result.pools.get(poolB.id).ok, false)
   assert.match(result.pools.get(poolB.id).error.message, /Failed to fetch/)
@@ -195,7 +251,7 @@ test('an unreadable range key fails its hook rather than dropping the range', as
   logs.push(depositLog(hookA, poolA.id, -200, 200, 1500))
   io.rangeKeys = async (hook, ids) => ids.map(() => null)
   const seed = { block: 1000, pools: { [poolA.id]: [[-100, 100]], [poolB.id]: [[-600, 600]] } }
-  const result = await fables.discoverRanges({ pools: [poolA, poolB], head: 2000, checkpoints: [seed], io })
+  const result = await fables.discoverRanges({ pools: [poolA, poolB], head: at(2000), checkpoints: [seed], io })
   assert.equal(result.pools.get(poolA.id).ok, false)
   assert.equal(result.pools.get(poolB.id).ok, true)
   assert.equal(result.checkpoint, null)

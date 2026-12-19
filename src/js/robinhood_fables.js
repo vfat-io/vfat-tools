@@ -55,10 +55,10 @@ const FablesPage = (function () {
   const manager = new ethers.utils.Interface(managerAbi)
   const state = {
     rpc: null, pools: [], tokens: new Map(), prices: new Map(), confidence: new Map(),
-    poolManager: null, head: null, headTime: null, feeFrom: null, feeSeconds: feeWindowSeconds,
+    poolManager: null, head: null, headHash: null, headTime: null, feeFrom: null, feeSeconds: feeWindowSeconds,
     positions: [], showZero: false, rangePools: new Map(),
     eip1193: null, account: null, walletChain: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
-    action: null, sending: false, status: '', spinner: null
+    action: null, sending: false, status: '', statusKind: '', statusProblem: false, problems: { ranges: '', wallet: '', fees: '' }, spinner: null
   }
   const byId = id => document.getElementById(id)
   const lower = value => String(value || '').toLowerCase()
@@ -126,7 +126,15 @@ const FablesPage = (function () {
     throw lastError
   }
 
-  function setStatus (text, kind) { state.status = text || ''; const node = byId('fables-status'); if (!node) return; node.hidden = !state.status; node.textContent = state.status; node.dataset.kind = kind || '' }
+  function setStatus (text, kind) { state.status = text || ''; state.statusKind = state.status ? kind || '' : ''; state.statusProblem = false; const node = byId('fables-status'); if (!node) return; node.hidden = !state.status; node.textContent = state.status; node.dataset.kind = kind || '' }
+  // Loading steps never replace an error, and an unread part of the page stays
+  // on screen until a later read of that part succeeds.
+  function progress (text) { if (state.statusKind !== 'error') setStatus(text) }
+  function problem (area, text) {
+    state.problems[area] = text || ''
+    const message = Object.keys(state.problems).map(key => state.problems[key]).filter(Boolean).join(' ')
+    if (message) { setStatus(message, 'error'); state.statusProblem = true } else if (state.statusProblem) setStatus('')
+  }
   function loading (active) { const box = byId('fables-loading'); const spin = byId('fables-loading-spin'); if (!box) return; box.hidden = !active; if (active && !state.spinner) { let index = 0; state.spinner = window.setInterval(function () { spin.textContent = ['[....]', '[=...]', '[.=..]', '[..=.]', '[...=]'][index++ % 5] }, 260) } if (!active && state.spinner) { window.clearInterval(state.spinner); state.spinner = null } }
   async function limited (items, count, fn) { const output = new Array(items.length); let next = 0; async function worker () { while (next < items.length) { const index = next++; output[index] = await fn(items[index], index) } } await Promise.all(Array.from({ length: Math.min(count, Math.max(1, items.length)) }, worker)); return output }
 
@@ -180,9 +188,15 @@ const FablesPage = (function () {
     }, 3)
   }
 
-  async function extsload (slots) {
-    const raw = await retryRpc(() => state.rpc.call({ to: state.poolManager, data: manager.encodeFunctionData('extsload(bytes32[])', [slots]) }), 3)
+  async function extsload (slots, blockHash) {
+    const data = manager.encodeFunctionData('extsload(bytes32[])', [slots])
+    const raw = await retryRpc(() => state.rpc.send('eth_call', [{ to: state.poolManager, data }, blockHash ? { blockHash } : 'latest']), 3)
     return manager.decodeFunctionResult('extsload(bytes32[])', raw)[0]
+  }
+
+  async function blockHash (number) {
+    const block = await retryRpc(() => state.rpc.getBlock(number), 3)
+    return block ? block.hash : null
   }
 
   async function rangeKeys (hookAddress, ids) {
@@ -191,14 +205,14 @@ const FablesPage = (function () {
     return values
   }
 
-  const rangeIo = { getLogs, extsload, rangeKeys }
+  const rangeIo = { getLogs, extsload, rangeKeys, blockHash }
 
   function storage () { try { return window.localStorage || null } catch (_) { return null } }
 
   async function discover () {
-    setStatus('Pools · registry')
+    progress('Pools · registry')
     const head = await retryRpc(() => state.rpc.getBlock('latest'), 3)
-    state.head = head.number; state.headTime = Number(head.timestamp)
+    state.head = head.number; state.headHash = head.hash; state.headTime = Number(head.timestamp)
     state.feeFrom = Math.max(0, state.head - Math.floor(feeWindowSeconds / blockSeconds))
     const raw = await retryRpc(() => state.rpc.call({ to: address.registry, data: registry.encodeFunctionData('activePools') }), 3)
     const entries = registry.decodeFunctionResult('activePools', raw)[0]
@@ -240,7 +254,7 @@ const FablesPage = (function () {
   }
 
   async function loadPoolState () {
-    setStatus('Pools · state')
+    progress('Pools · state')
     const calls = []
     state.pools.forEach(function (pool) {
       const slot = ethers.utils.keccak256(ethers.utils.defaultAbiCoder.encode(['bytes32', 'uint256'], [pool.id, poolsSlot]))
@@ -294,13 +308,13 @@ const FablesPage = (function () {
   // fables_ranges.mjs. A pool whose hook could not be read stays unready rather
   // than showing no ranges.
   async function loadRanges () {
-    setStatus('Ranges')
+    progress('Ranges')
     const pools = state.pools.map(pool => ({ id: pool.id, hook: pool.hook, tickSpacing: pool.tickSpacing }))
     const store = storage()
     const cached = store ? fables.cacheRead(store, rangeCacheKey) : null
     const result = await fables.discoverRanges({
-      pools, head: state.head, checkpoints: [rangeCheckpoint, cached], io: rangeIo, budget: rangeSearchBudget,
-      onProgress: progress => setStatus('Ranges · ' + (progress.stage === 'logs' ? progress.done + '/' + progress.total : progress.total))
+      pools, head: { number: state.head, hash: state.headHash }, checkpoints: [rangeCheckpoint, cached], io: rangeIo, budget: rangeSearchBudget,
+      onProgress: step => progress('Ranges · ' + (step.stage === 'logs' ? step.done + '/' + step.total : step.total))
     })
     state.rangePools = new Map()
     state.pools.forEach(function (pool) {
@@ -313,7 +327,8 @@ const FablesPage = (function () {
     if (result.checkpoint && store) fables.cacheWrite(store, rangeCacheKey, result.checkpoint)
     compute(); render()
     const failed = state.pools.filter(pool => !pool.ready).length
-    if (failed) setStatus(failed + ' of ' + state.pools.length + ' pools could not be read.', 'error'); else if (state.status.indexOf('Ranges') === 0) setStatus('')
+    problem('ranges', failed ? failed + ' of ' + state.pools.length + ' pools could not be read.' : '')
+    if (state.status.indexOf('Ranges') === 0) progress('')
   }
 
   async function loadFees () {
@@ -321,7 +336,7 @@ const FablesPage = (function () {
     if (!ready.length) return
     const totals = await fables.loadFees({
       pools: ready.map(pool => ({ id: pool.id, hook: pool.hook })), fromBlock: state.feeFrom, head: state.head, io: rangeIo, poolOfRange: state.rangePools,
-      onProgress: progress => { if (!state.status || state.status.indexOf('Fees') === 0) setStatus('Fees · ' + progress.done + '/' + progress.total) }
+      onProgress: step => { if (!state.status || state.status.indexOf('Fees') === 0) progress('Fees · ' + step.done + '/' + step.total) }
     })
     ready.forEach(function (pool) {
       const entry = totals.get(lower(pool.id))
@@ -331,7 +346,9 @@ const FablesPage = (function () {
       pool.fee1 = pool.feeReady ? amountNum(entry.raw1, decimals1) : 0
     })
     compute(); render()
-    if (state.status.indexOf('Fees') === 0) setStatus('')
+    if (state.status.indexOf('Fees') === 0) progress('')
+    const missing = ready.filter(pool => !pool.feeReady).length
+    problem('fees', missing ? 'Fees for ' + missing + ' of ' + ready.length + ' pools could not be read.' : '')
   }
 
   async function measureFeeWindow () {
@@ -396,6 +413,9 @@ const FablesPage = (function () {
     const tvl = state.pools.reduce((sum, pool) => sum + (finite(pool.tvl) ? pool.tvl : 0), 0)
     const fees = state.pools.reduce((sum, pool) => sum + (finite(pool.feeUsd) ? pool.feeUsd : 0), 0)
     const priced = state.pools.filter(pool => finite(pool.tvl)).length
+    // A fee total covers the priced pools whose fees were read; say so when that is fewer.
+    const feeKnown = state.pools.filter(pool => finite(pool.feeUsd)).length
+    const feeText = !feeKnown ? '—' : feeKnown < priced ? usd(fees) + ' (' + feeKnown + '/' + priced + ' pools)' : usd(fees)
     const scheduled = state.pools.filter(pool => pool.session !== null)
     const alwaysOn = state.pools.filter(pool => pool.ready && pool.openSec === null).length
     let calendar = ''
@@ -406,7 +426,7 @@ const FablesPage = (function () {
         ' (' + clock(first.openSec) + '–' + clock(first.closeSec) + ' ET)'
     }
     if (alwaysOn) calendar += ' · ' + alwaysOn + ' always-on'
-    node.textContent = 'Fables TVL ' + usd(tvl) + ' · ' + priced + '/' + state.pools.length + ' pools priced · fees ' + usd(fees) + ' / ' + Math.round(state.feeSeconds / 86400) + 'd' + calendar
+    node.textContent = 'Fables TVL ' + usd(tvl) + ' · ' + priced + '/' + state.pools.length + ' pools priced · fees ' + feeText + ' / ' + Math.round(state.feeSeconds / 86400) + 'd' + calendar
   }
 
   function renderPools () {
@@ -451,7 +471,7 @@ const FablesPage = (function () {
       addCell(row, position.shares.toString())
       addCell(row, compact(position.amount0) + ' ' + info0.symbol + '\n' + compact(position.amount1) + ' ' + info1.symbol)
       addCell(row, usd(position.value))
-      addCell(row, formatAmount(position.owed0, info0.decimals) + ' ' + info0.symbol + '\n' + formatAmount(position.owed1, info1.decimals) + ' ' + info1.symbol)
+      addCell(row, position.owed0 && position.owed1 ? formatAmount(position.owed0, info0.decimals) + ' ' + info0.symbol + '\n' + formatAmount(position.owed1, info1.decimals) + ' ' + info1.symbol : '—')
       const actions = e('td', { className: 'fables-actions' })
       actions.appendChild(button('claim fees', function () { return claimFees(position) }))
       actions.appendChild(button('withdraw', function () { return openWithdraw(position) }))
@@ -471,12 +491,16 @@ const FablesPage = (function () {
   // positions are its balances across every live range.
   async function loadPositions () {
     state.positions = []
-    if (!state.account || !correctChain()) { renderPositions(); return }
-    setStatus('Wallet · ranges')
+    if (!state.account || !correctChain()) { problem('wallet', ''); renderPositions(); return }
+    progress('Wallet · ranges')
     const account = state.account
     const list = state.pools.filter(pool => pool.ready).flatMap(pool => pool.ranges)
     const balances = await batch(list.map(range => ({ target: range.pool.hook, iface: hook, method: 'balanceOf', args: [account, range.id], fallback: null })))
     if (account !== state.account) return
+    // A pool is unread for this wallet if its ranges are unknown or any of its
+    // balances failed; positions read elsewhere are still shown.
+    const unread = new Set(state.pools.filter(pool => !pool.ready))
+    list.forEach((range, index) => { if (!balances[index]) unread.add(range.pool) })
     const held = list.map((range, index) => ({ range, shares: balances[index] })).filter(entry => entry.shares && !entry.shares.isZero())
     const users = await batch(held.map(entry => ({ target: entry.range.pool.hook, iface: hook, method: 'userPosition', args: [entry.range.id, account], fallback: null })))
     if (account !== state.account) return
@@ -484,14 +508,15 @@ const FablesPage = (function () {
       const range = entry.range; const user = users[index]
       return {
         id: range.id, pool: range.pool, shares: entry.shares, tickLower: range.tickLower, tickUpper: range.tickUpper,
-        owed0: user ? user.owed0 : ethers.constants.Zero, owed1: user ? user.owed1 : ethers.constants.Zero,
+        owed0: user ? user.owed0 : null, owed1: user ? user.owed1 : null,
         amount0: NaN, amount1: NaN, value: NaN, owedUsd: NaN
       }
     })
     compute()
     state.positions.sort((a, b) => (b.value || 0) - (a.value || 0))
     renderPositions()
-    if (balances.incomplete || users.incomplete) setStatus('Some wallet ranges could not be read.', 'error'); else if (state.status.indexOf('Wallet') === 0) setStatus('')
+    if (state.status.indexOf('Wallet') === 0) progress('')
+    problem('wallet', unread.size ? 'Wallet ranges in ' + unread.size + ' pool' + (unread.size === 1 ? '' : 's') + ' could not be read.' : '')
   }
 
   function requireWallet () { if (!state.account || !state.eip1193) throw new Error('Connect wallet.'); if (!correctChain()) throw new Error('Switch to Robinhood Chain.') }
@@ -579,7 +604,7 @@ const FablesPage = (function () {
     const dialog = byId('fables-action-dialog'); if (dialog && dialog.open) dialog.close()
     state.action = null
     const head = await retryRpc(() => state.rpc.getBlock('latest'), 3)
-    if (head && head.number > state.head) state.head = head.number
+    if (head && head.number > state.head) { state.head = head.number; state.headHash = head.hash }
     await loadPoolState(); await loadRanges(); await loadPositions()
   }
 
@@ -641,8 +666,8 @@ const FablesPage = (function () {
   }
 
   async function refresh () {
-    state.pools = []; state.tokens = new Map(); render(); loading(true)
-    await load(); await loadPositions(); await loadFees(); loading(false); if (['Ranges', 'Pools', 'Fees'].some(prefix => state.status.indexOf(prefix) === 0)) setStatus('')
+    state.pools = []; state.tokens = new Map(); state.problems = { ranges: '', wallet: '', fees: '' }; setStatus(''); render(); loading(true)
+    await load(); await loadPositions(); await loadFees(); loading(false); if (['Ranges', 'Pools', 'Wallet', 'Fees'].some(prefix => state.status.indexOf(prefix) === 0)) progress('')
   }
 
   function bindUi () {
@@ -662,7 +687,7 @@ const FablesPage = (function () {
     await loadPositions()
     await loadFees()
     loading(false)
-    if (['Ranges', 'Pools', 'Wallet', 'Fees'].some(prefix => state.status.indexOf(prefix) === 0)) setStatus('')
+    if (['Ranges', 'Pools', 'Wallet', 'Fees'].some(prefix => state.status.indexOf(prefix) === 0)) progress('')
     render()
   }
 

@@ -7,7 +7,8 @@
  *
  * Ranges are found from three sources, newest first:
  *   1. a checkpoint: every range that held liquidity at one block, either the
- *      snapshot in robinhood_fables_ranges.js or the copy this browser saved;
+ *      snapshot in robinhood_fables_ranges.js or the copy this browser saved
+ *      (used only while its block hash is still on the chain);
  *   2. Deposited logs after the checkpoint, one hook per filter, so the RPC
  *      allows 10,000,000-block spans (a filter with several addresses or topic
  *      values is limited to 100,000 blocks);
@@ -125,16 +126,23 @@ async function exhaustiveRanges ({ pool, extsload, budget, chunk }) {
   const lowerMass = new Map(); const upperMass = new Map()
   ticks.forEach((tick, index) => { const mass = tickMasses(infos[index]); lowerMass.set(tick, mass.lower); upperMass.set(tick, mass.upper) })
   const tested = new Set(); const found = []
-  let tests = 0
+  // Pairs are counted against the budget as they are generated, so a pool
+  // with thousands of ticks is given up on without building every pair first.
+  function fresh (each) {
+    const pairs = []
+    each(function (low, high) {
+      const key = low + ':' + high
+      if (high <= low || tested.has(key)) return
+      tested.add(key); pairs.push([low, high])
+      if (budget !== undefined && tested.size > budget) throw new Error('Range search for ' + pool.id + ' exceeds ' + budget + ' reads.')
+    })
+    return pairs
+  }
   async function test (pairs) {
-    const fresh = pairs.filter(pair => !tested.has(pair[0] + ':' + pair[1]))
-    if (!fresh.length) return 0
-    tests += fresh.length
-    if (budget !== undefined && tests > budget) throw new Error('Range search for ' + pool.id + ' exceeds ' + budget + ' reads.')
-    fresh.forEach(pair => tested.add(pair[0] + ':' + pair[1]))
-    const values = await readSlots(extsload, fresh.map(pair => positionSlot(state, pool.hook, pair[0], pair[1])), chunk)
+    if (!pairs.length) return 0
+    const values = await readSlots(extsload, pairs.map(pair => positionSlot(state, pool.hook, pair[0], pair[1])), chunk)
     let count = 0
-    fresh.forEach(function (pair, index) {
+    pairs.forEach(function (pair, index) {
       const liquidity = liquidityOf(values[index])
       if (liquidity.isZero()) return
       count += 1
@@ -149,13 +157,12 @@ async function exhaustiveRanges ({ pool, extsload, budget, chunk }) {
   for (;;) {
     const byMass = new Map()
     uppers().forEach(tick => { const key = upperMass.get(tick).toString(); if (!byMass.has(key)) byMass.set(key, []); byMass.get(key).push(tick) })
-    const pairs = []
-    lowers().forEach(low => (byMass.get(lowerMass.get(low).toString()) || []).forEach(high => { if (high > low) pairs.push([low, high]) }))
+    const pairs = fresh(add => lowers().forEach(low => (byMass.get(lowerMass.get(low).toString()) || []).forEach(high => add(low, high))))
     if (!await test(pairs)) break
   }
-  const highs = uppers(); const pairs = []
-  lowers().forEach(low => highs.forEach(high => { if (high > low) pairs.push([low, high]) }))
-  await test(pairs)
+  const highs = uppers().sort((a, b) => a - b)
+  const above = function (tick) { let low = 0; let high = highs.length; while (low < high) { const middle = (low + high) >> 1; if (highs[middle] > tick) high = middle; else low = middle + 1 } return low }
+  await test(fresh(add => lowers().forEach(function (low) { for (let index = above(low); index < highs.length; index += 1) add(low, highs[index]) })))
   return found.sort((a, b) => a.tickLower - b.tickLower || a.tickUpper - b.tickUpper)
 }
 
@@ -189,8 +196,12 @@ async function scanLogs (getLogs, filter, fromBlock, toBlock, onChunk) {
   return output
 }
 
+// A checkpoint: { block, hash?, pools: { poolId: [[tickLower, tickUpper], ...] } }.
+// `hash` is set on a copy saved by a browser, which is only used while that
+// block is still on the chain.
 function validCheckpoint (value) {
   if (!value || !Number.isSafeInteger(value.block) || value.block < 0 || !value.pools || typeof value.pools !== 'object') return false
+  if (value.hash !== undefined && !/^0x[0-9a-f]{64}$/.test(value.hash)) return false
   return Object.keys(value.pools).every(id => /^0x[0-9a-f]{64}$/.test(id) && Array.isArray(value.pools[id]) && value.pools[id].every(range => Array.isArray(range) && range.length === 2 && Number.isInteger(range[0]) && Number.isInteger(range[1]) && range[0] < range[1] && range[0] >= minTick && range[1] <= maxTick))
 }
 
@@ -198,55 +209,80 @@ function newestCheckpoint (...values) {
   return values.filter(validCheckpoint).sort((a, b) => b.block - a.block)[0] || null
 }
 
-// pools: [{ id, hook, tickSpacing, key }] from the registry.
-// io: { getLogs(filter), extsload(slots), rangeKeys(hook, ids), manager }.
+// Valid checkpoints, newest first, without any whose block is no longer on the
+// chain: a range emptied on a replaced block would otherwise stay missing, as
+// it has no later deposit to find it by.
+async function usableCheckpoints (checkpoints, io) {
+  const output = []
+  for (const checkpoint of (checkpoints || []).filter(validCheckpoint).sort((a, b) => b.block - a.block)) {
+    if (checkpoint.hash) {
+      let hash = null
+      try { hash = await io.blockHash(checkpoint.block) } catch (_) {}
+      if (!hash || lower(hash) !== checkpoint.hash) continue
+    }
+    output.push(checkpoint)
+  }
+  return output
+}
+
+// pools: [{ id, hook, tickSpacing }] from the registry.
+// head: { number, hash } of the block every state read is pinned to.
+// io: { getLogs(filter), extsload(slots, blockHash), rangeKeys(hook, ids), blockHash(number) }.
 // Returns { pools: Map(poolId -> { ok, error, ranges: [{ id, tickLower, tickUpper, liquidity }] }),
-//           checkpoint } where checkpoint is complete at `head` when every pool is ok.
+//           checkpoint } where checkpoint is complete at head when every pool is ok.
 async function discoverRanges ({ pools, head, checkpoints, io, budget, onProgress }) {
-  const base = newestCheckpoint(...(checkpoints || []))
+  const block = head.number
+  const extsload = slots => io.extsload(slots, head.hash)
+  const sources = await usableCheckpoints(checkpoints, io)
   const byId = new Map(pools.map(pool => [lower(pool.id), pool]))
   const result = new Map(pools.map(pool => [lower(pool.id), { ok: true, error: null, ranges: [] }]))
   const fail = (poolId, error) => { const entry = result.get(poolId); if (entry && entry.ok) { entry.ok = false; entry.error = error } }
   const candidates = new Map(pools.map(pool => [lower(pool.id), new Map()]))
   const add = (poolId, tickLower, tickUpper) => { const map = candidates.get(poolId); if (map) map.set(tickLower + ':' + tickUpper, [tickLower, tickUpper]) }
+  // Each pool starts from the newest checkpoint that covers it.
+  const coveredAt = new Map()
   const uncovered = []
   pools.forEach(function (pool) {
     const poolId = lower(pool.id)
-    const known = base && base.pools[poolId]
-    if (known) known.forEach(range => add(poolId, range[0], range[1])); else uncovered.push(pool)
+    const source = sources.find(checkpoint => checkpoint.pools[poolId])
+    if (!source) { uncovered.push(pool); return }
+    coveredAt.set(poolId, source.block)
+    source.pools[poolId].forEach(range => add(poolId, range[0], range[1]))
   })
   const known = new Set()
   candidates.forEach((map, poolId) => map.forEach(range => known.add(rangeId(poolId, range[0], range[1]))))
 
-  // Deposited logs since the checkpoint, one hook at a time.
+  // Deposited logs since each hook's oldest covered pool, one hook at a time.
   const hooks = [...new Set(pools.map(pool => lower(pool.hook)))]
-  const from = base ? Math.max(0, base.block + 1 - reorgLookback) : null
   let done = 0
   for (const hook of hooks) {
     const hookPools = pools.filter(pool => lower(pool.hook) === hook)
-    if (from === null || from > head) { done += 1; continue }
-    try {
-      const logs = await scanLogs(io.getLogs, { address: hook, topics: [depositedTopic] }, from, head)
-      const ids = [...new Set(logs.map(log => lower(log.topics[2])).filter(id => id && !known.has(id)))]
-      if (ids.length) {
-        const keys = await io.rangeKeys(hook, ids)
-        ids.forEach(function (id, index) {
-          const value = keys[index]
-          if (!value) { hookPools.forEach(pool => fail(lower(pool.id), new Error('Range key read failed.'))); return }
-          if (!value.exists) return
-          const poolId = poolIdOf(value.key)
-          if (byId.has(poolId)) { add(poolId, Number(value.tickLower), Number(value.tickUpper)); known.add(id) }
-        })
-      }
-    } catch (error) { hookPools.forEach(pool => fail(lower(pool.id), error)) }
+    const starts = hookPools.map(pool => coveredAt.get(lower(pool.id))).filter(value => value !== undefined)
+    const from = starts.length ? Math.max(0, Math.min(...starts) + 1 - reorgLookback) : null
+    if (from !== null && from <= block) {
+      try {
+        const logs = await scanLogs(io.getLogs, { address: hook, topics: [depositedTopic] }, from, block)
+        const ids = [...new Set(logs.map(log => lower(log.topics[2])).filter(id => id && !known.has(id)))]
+        if (ids.length) {
+          const keys = await io.rangeKeys(hook, ids)
+          ids.forEach(function (id, index) {
+            const value = keys[index]
+            if (!value) { hookPools.forEach(pool => fail(lower(pool.id), new Error('Range key read failed.'))); return }
+            if (!value.exists) return
+            const poolId = poolIdOf(value.key)
+            if (byId.has(poolId)) { add(poolId, Number(value.tickLower), Number(value.tickUpper)); known.add(id) }
+          })
+        }
+      } catch (error) { hookPools.forEach(pool => fail(lower(pool.id), error)) }
+    }
     done += 1
     if (onProgress) onProgress({ stage: 'logs', done, total: hooks.length })
   }
 
-  // Pools the checkpoint does not cover are read from their tick bitmap.
+  // Pools no checkpoint covers are read from their tick bitmap.
   for (const pool of uncovered) {
     const poolId = lower(pool.id)
-    try { (await exhaustiveRanges({ pool, extsload: io.extsload, budget })).forEach(range => add(poolId, range.tickLower, range.tickUpper)) } catch (error) { fail(poolId, error) }
+    try { (await exhaustiveRanges({ pool, extsload, budget })).forEach(range => add(poolId, range.tickLower, range.tickUpper)) } catch (error) { fail(poolId, error) }
   }
 
   // Confirm every candidate against the PoolManager.
@@ -257,7 +293,7 @@ async function discoverRanges ({ pools, head, checkpoints, io, budget, onProgres
   })
   if (onProgress) onProgress({ stage: 'liquidity', done: 0, total: list.length })
   let values = null
-  try { values = await readSlots(io.extsload, list.map(item => item.slot)) } catch (error) { pools.forEach(pool => fail(lower(pool.id), error)) }
+  try { values = await readSlots(extsload, list.map(item => item.slot)) } catch (error) { pools.forEach(pool => fail(lower(pool.id), error)) }
   if (values) {
     list.forEach(function (item, index) {
       const liquidity = liquidityOf(values[index])
@@ -267,11 +303,12 @@ async function discoverRanges ({ pools, head, checkpoints, io, budget, onProgres
   }
   result.forEach(entry => entry.ranges.sort((a, b) => a.tickLower - b.tickLower || a.tickUpper - b.tickUpper))
 
+  // Only the pools read here are complete at this block. A pool the registry
+  // left out is not carried forward: when it returns, it starts from an older
+  // checkpoint or from its tick bitmap.
   let checkpoint = null
   if ([...result.values()].every(entry => entry.ok)) {
-    checkpoint = { block: head, pools: {} }
-    // Keep pools the newest checkpoint covered but the registry no longer lists.
-    if (base) Object.keys(base.pools).forEach(poolId => { if (!byId.has(poolId)) checkpoint.pools[poolId] = base.pools[poolId] })
+    checkpoint = { block, hash: lower(head.hash), pools: {} }
     result.forEach((entry, poolId) => { checkpoint.pools[poolId] = entry.ranges.map(range => [range.tickLower, range.tickUpper]) })
   }
   return { pools: result, checkpoint }
@@ -324,5 +361,5 @@ function cacheWrite (storage, key, value) {
 export {
   depositedTopic, feesTopic, hookAbi, managerAbi, maxLogSpan,
   poolIdOf, rangeId, poolState, positionSlot, tickSlot, bitmapWords, bitmapSlot, wordTicks, tickMasses, liquidityOf,
-  readSlots, exhaustiveRanges, rpcMessage, isLogLimit, scanLogs, validCheckpoint, newestCheckpoint, discoverRanges, loadFees, cacheRead, cacheWrite
+  readSlots, exhaustiveRanges, rpcMessage, isLogLimit, scanLogs, validCheckpoint, newestCheckpoint, usableCheckpoints, discoverRanges, loadFees, cacheRead, cacheWrite
 }

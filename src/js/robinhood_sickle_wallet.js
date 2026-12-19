@@ -581,9 +581,14 @@ const fablesRangeCheckpoint = require('./robinhood_fables_ranges.js')
           return state.rpc.send('eth_getLogs', [{ address: filter.address, topics: filter.topics, fromBlock: ethers.utils.hexValue(filter.fromBlock), toBlock: ethers.utils.hexValue(filter.toBlock) }])
         }, 0)
       },
-      extsload: async function (slots) {
-        const response = await rpcCall({ to: manager, data: fablesManagerInterface.encodeFunctionData('extsload', [slots]) })
+      extsload: async function (slots, blockHash) {
+        const data = fablesManagerInterface.encodeFunctionData('extsload', [slots])
+        const response = await retryRpc(function () { return state.rpc.send('eth_call', [{ to: manager, data }, blockHash ? { blockHash } : 'latest']) }, 0)
         return fablesManagerInterface.decodeFunctionResult('extsload', response)[0]
+      },
+      blockHash: async function (number) {
+        const block = await retryRpc(function () { return state.rpc.send('eth_getBlockByNumber', [ethers.utils.hexValue(number), false]) }, 0)
+        return block ? block.hash : null
       },
       rangeKeys: async function (hook, ids) {
         const results = await aggregate(ids.map(function (id) { return { target: hook, data: fablesLedgerInterface.encodeFunctionData('rangeKey', [id]) } }))
@@ -600,7 +605,9 @@ const fablesRangeCheckpoint = require('./robinhood_fables_ranges.js')
     state.scans.push(scan)
     renderScans()
     try {
-      const head = await rpcBlockNumber()
+      const latest = await retryRpc(function () { return state.rpc.send('eth_getBlockByNumber', ['latest', false]) }, 0)
+      if (!latest || !latest.hash) throw new Error('Latest block unavailable.')
+      const head = { number: ethers.BigNumber.from(latest.number).toNumber(), hash: latest.hash }
       const managerResult = (await aggregate([{ target: pools[0].hook, data: fablesLedgerInterface.encodeFunctionData('poolManager') }]))[0]
       if (!managerResult || !managerResult.success) throw new Error('Fables pool manager unavailable.')
       const manager = fablesLedgerInterface.decodeFunctionResult('poolManager', managerResult.returnData)[0]
