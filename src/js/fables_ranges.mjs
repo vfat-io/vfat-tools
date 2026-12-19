@@ -209,12 +209,14 @@ function newestCheckpoint (...values) {
   return values.filter(validCheckpoint).sort((a, b) => b.block - a.block)[0] || null
 }
 
-// Valid checkpoints, newest first, without any whose block is no longer on the
-// chain: a range emptied on a replaced block would otherwise stay missing, as
-// it has no later deposit to find it by.
-async function usableCheckpoints (checkpoints, io) {
+// Valid checkpoints at or before `block`, newest first, without any whose block
+// is no longer on the chain: a range emptied on a replaced block would
+// otherwise stay missing, as it has no later deposit to find it by. A newer
+// checkpoint, such as one another tab saved during this read, cannot describe
+// the state at `block`.
+async function usableCheckpoints (checkpoints, io, block) {
   const output = []
-  for (const checkpoint of (checkpoints || []).filter(validCheckpoint).sort((a, b) => b.block - a.block)) {
+  for (const checkpoint of (checkpoints || []).filter(validCheckpoint).filter(checkpoint => checkpoint.block <= block).sort((a, b) => b.block - a.block)) {
     if (checkpoint.hash) {
       let hash = null
       try { hash = await io.blockHash(checkpoint.block) } catch (_) {}
@@ -233,7 +235,7 @@ async function usableCheckpoints (checkpoints, io) {
 async function discoverRanges ({ pools, head, checkpoints, io, budget, onProgress }) {
   const block = head.number
   const extsload = slots => io.extsload(slots, head.hash)
-  const sources = await usableCheckpoints(checkpoints, io)
+  const sources = await usableCheckpoints(checkpoints, io, block)
   const byId = new Map(pools.map(pool => [lower(pool.id), pool]))
   const result = new Map(pools.map(pool => [lower(pool.id), { ok: true, error: null, ranges: [] }]))
   const fail = (poolId, error) => { const entry = result.get(poolId); if (entry && entry.ok) { entry.ok = false; entry.error = error } }
@@ -354,8 +356,12 @@ function cacheRead (storage, key) {
   try { const value = JSON.parse(storage.getItem(key)); return validCheckpoint(value) ? value : null } catch (_) { return null }
 }
 
+// A read that finishes after a newer one (another tab) leaves the newer copy.
 function cacheWrite (storage, key, value) {
-  try { if (validCheckpoint(value)) storage.setItem(key, JSON.stringify(value)) } catch (_) { /* storage full or unavailable */ }
+  if (!validCheckpoint(value)) return
+  const stored = cacheRead(storage, key)
+  if (stored && stored.block > value.block) return
+  try { storage.setItem(key, JSON.stringify(value)) } catch (_) { /* storage full or unavailable */ }
 }
 
 export {

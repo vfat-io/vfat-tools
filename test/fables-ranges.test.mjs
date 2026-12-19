@@ -222,6 +222,20 @@ test('a saved checkpoint whose block was replaced is not used', async () => {
   io.chain.set(1500, hashOf(1500, 1))
   const trusted = await fables.discoverRanges({ pools: [poolA, poolB], head: at(1501), checkpoints: [seed, saved], io })
   assert.deepEqual(ranges(trusted), [[-200, 200]])
+  // A read pinned before that block does not start from it.
+  const earlier = await fables.discoverRanges({ pools: [poolA, poolB], head: at(1499), checkpoints: [seed, saved], io })
+  assert.deepEqual(ranges(earlier), live)
+  assert.equal(earlier.checkpoint.block, 1499)
+})
+
+test('a saved checkpoint is not replaced by an older one', () => {
+  const storage = { value: null, getItem () { return this.value }, setItem (key, value) { this.value = value } }
+  const pool = '0x' + 'ab'.repeat(32)
+  fables.cacheWrite(storage, 'k', { block: 1500, hash: hashOf(1500), pools: { [pool]: [] } })
+  fables.cacheWrite(storage, 'k', { block: 1499, hash: hashOf(1499), pools: { [pool]: [[-10, 10]] } })
+  assert.equal(fables.cacheRead(storage, 'k').block, 1500)
+  fables.cacheWrite(storage, 'k', { block: 1600, hash: hashOf(1600), pools: { [pool]: [[-10, 10]] } })
+  assert.equal(fables.cacheRead(storage, 'k').block, 1600)
 })
 
 test('a newer browser copy replaces the shipped checkpoint, and an uncovered pool is read from state', async () => {
