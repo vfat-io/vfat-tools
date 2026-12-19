@@ -82,7 +82,7 @@ async function sicklePositionsMissingPrices(llamaChain, addresses, prices) {
   }
 }
 
-// managers: [{ name, address, family, actions? }] (actions: false = quote API has no strategy, Withdraw only); llamaChain: DefiLlama chain key (e.g. "base") for unlisted tokens.
+// managers: [{ name, address, family, actions?, gaugeVoter? }] (gaugeVoter: the Voter of a gauge-paying manager (Shadow); actions: false = quote API has no strategy, Withdraw only); llamaChain: DefiLlama chain key (e.g. "base") for unlisted tokens.
 // Returns one info object per NFT held by the Sickle.
 async function loadSicklePositions(App, sickleAddress, managers, prices, llamaChain) {
   const nftManagers = managers.map(m => new ethcall.Contract(m.address, SICKLE_POSITIONS_NFT_MANAGER_ABI))
@@ -145,6 +145,15 @@ async function loadSicklePositionsByIds(App, entries, prices, llamaChain) {
     return pos.key !== undefined ? factory.getPool(pos.token0, pos.token1, pos.key) : factory.poolByPair(pos.token0, pos.token1)
   }))
 
+  // A gauge-paying manager (Shadow): the pool's gauge, if it has one, collects the LP fees and pays rewards to the holder instead.
+  const gaugeEntries = entries.map((e, i) => i).filter(i => entries[i].manager.gaugeVoter && pools[i] !== ethers.constants.AddressZero)
+  const gaugeOf = new Map()
+  if (gaugeEntries.length > 0) {
+    const gaugeAddresses = await App.ethcallProvider.all(gaugeEntries.map(i =>
+      new ethcall.Contract(entries[i].manager.gaugeVoter, SICKLE_POSITIONS_JSON_ABI(['function gaugeForPool(address pool) view returns (address)'])).gaugeForPool(pools[i])))
+    gaugeEntries.forEach((i, k) => gaugeOf.set(i, gaugeAddresses[k]))
+  }
+
   const tokenAddresses = [...new Set(positions.flatMap(p => [p.token0, p.token1]))]
   const tokenCalls = tokenAddresses.flatMap(t => {
     const c = new ethcall.Contract(t, SICKLE_POSITIONS_ERC20_ABI)
@@ -165,6 +174,7 @@ async function loadSicklePositionsByIds(App, entries, prices, llamaChain) {
       family: e.manager.family,
       sickleActions: e.manager.actions !== false,
       nftId: e.nftId.toString(),
+      hasGauge: !!gaugeOf.get(i) && gaugeOf.get(i) !== ethers.constants.AddressZero,
       poolAddress,
       token0Address: pos.token0,
       token1Address: pos.token1,
@@ -259,6 +269,8 @@ function sicklePositionsAmountLabel(info, raw0, raw1, usd) {
 
 // Exit removes the position plus its uncollected fees.
 function sicklePositionsExitLabel(info, target) {
+  // A gauge keeps the LP fees: the exit pays the position, plus the gauge's rewards (named generically: they are paid as x33 or SHADOW, not as the xSHADOW the gauge accrues).
+  if (info.hasGauge) return `Exit to ${target} (${sicklePositionsAmountLabel(info, info.amount0Raw, info.amount1Raw, info.positionUsd)} + gauge rewards)`
   const usd = info.positionUsd === null || info.feesUsd === null ? null : info.positionUsd + info.feesUsd
   return `Exit to ${target} (${sicklePositionsAmountLabel(info, info.amount0Raw + info.fees0Raw, info.amount1Raw + info.fees1Raw, usd)})`
 }
@@ -316,13 +328,15 @@ function printSicklePositions(infos, options) {
             _print_link(sicklePositionsExitLabel(info, nativeSymbol), () => window.SickleLocal.withdraw.withdrawToToken(poolData, info.nftId))
           }
         }
-        if (hasFees) {
+        // With a gauge the rewards are the gauge's (amounts unknown here), not the LP fees
+        const rewardsLabel = info.hasGauge ? 'gauge rewards' : sicklePositionsAmountLabel(info, info.fees0Raw, info.fees1Raw, info.feesUsd)
+        if (hasFees || info.hasGauge) {
           indent()
-          _print_link(`Claim Rewards to Underlying (${sicklePositionsAmountLabel(info, info.fees0Raw, info.fees1Raw, info.feesUsd)})`,
+          _print_link(`Claim Rewards to Underlying (${rewardsLabel})`,
             () => window.SickleLocal.harvest.harvestToUnderlying(poolData, info.nftId))
           if (canSwap) {
             indent()
-            _print_link(`Claim Rewards to ${nativeSymbol} (${sicklePositionsAmountLabel(info, info.fees0Raw, info.fees1Raw, info.feesUsd)})`,
+            _print_link(`Claim Rewards to ${nativeSymbol} (${rewardsLabel})`,
               () => window.SickleLocal.harvest.harvestToNative(poolData, info.nftId))
           }
         }
@@ -332,9 +346,9 @@ function printSicklePositions(infos, options) {
           _print_link(sicklePositionsRebalanceLabel(info, inRange),
             () => window.SickleLocal.rebalance.rebalance(poolData, info.nftId, info.tickLower, info.tickUpper, info.currentTick))
         }
-        if (canSwap && hasLiquidity && hasFees) {
+        if (canSwap && hasLiquidity && (hasFees || info.hasGauge)) {
           indent()
-          _print_link(`Compound (${sicklePositionsAmountLabel(info, info.fees0Raw, info.fees1Raw, info.feesUsd)})`,
+          _print_link(`Compound (${rewardsLabel})`,
             () => window.SickleLocal.compound.compound(poolData, info.nftId))
         }
         continue

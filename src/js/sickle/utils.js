@@ -5,6 +5,7 @@
  */
 
 import { customNetworks } from '../config.js'
+import { isLocallyBuilt, isProviderRevert, MOVED_MESSAGE } from './builder.js'
 
 /**
  * Operation types for transaction receipt handling
@@ -155,6 +156,12 @@ export async function simulateTransaction(provider, walletAddress, callData, enc
     })
     console.log('✅ Simulation successful')
   } catch (simError) {
+    // Locally built calldata that really reverts is not sent (the price moved, or the position changed, since it was prepared).
+    // A network or node error says nothing and, like any SDK-built calldata, goes on as before.
+    if (isLocallyBuilt(callData) && isProviderRevert(simError)) {
+      console.warn('Simulation reverted, not sending:', simError)
+      throw Object.assign(new Error(MOVED_MESSAGE), { userFacing: true })
+    }
     console.warn('⚠️  Simulation failed (this may be expected for some contracts):', simError.message)
     // Don't throw - some contracts revert on eth_call but work fine with actual transactions
     // throw new Error(`Transaction would fail: ${simError.message || 'Unknown error'}`)
@@ -234,6 +241,15 @@ export function handleTransactionReceipt(receipt, txHash, operationType) {
 }
 
 /**
+ * Tell the user something about the transaction being built, before they sign it (the pages have no other place for it than alert).
+ * @param {string} message
+ */
+export function notifyUser(message) {
+  console.warn(message)
+  alert(message)
+}
+
+/**
  * Normalize poolId for Sickle SDK + quote API.
  *
  * - For most CL protocols (Aerodrome/Velodrome/Ramses-style), poolId is unused and should be "0".
@@ -255,6 +271,7 @@ export function normalizeSicklePoolId(poolId) {
 }
 
 export default {
+  notifyUser,
   OperationType,
   getNativeTokenSymbol,
   initializeWalletProvider,

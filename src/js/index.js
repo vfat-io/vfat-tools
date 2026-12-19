@@ -25,6 +25,7 @@ import SickleLpWithdraw from './sickle/lp-withdraw.js'
 import SickleLpCompound from './sickle/lp-compound.js'
 import { canBuildLocally, canSwapLocallyFor } from './sickle/builder.js'
 import { harvestToUnderlying, harvestToNative } from './sickle/harvest.js'
+import { localLinks } from './sickle/local-links.js'
 
 // Protocol helpers (bundled, exposed via window.Sickle.protocols)
 import * as UniswapV4Protocol from './sickle/protocols/uniswap_v4.js'
@@ -67,6 +68,7 @@ window.SickleLocal = {
   harvest: { harvestToUnderlying, harvestToNative },
   compound: { compound: SickleCompound.compound },
   rebalance: { rebalance: SickleRebalance.rebalance },
+  localLinks,
 }
 
 if (document.location.href.includes('uniswap-v4')) {
