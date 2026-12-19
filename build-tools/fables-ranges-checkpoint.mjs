@@ -1,0 +1,100 @@
+#!/usr/bin/env node
+/* Writes src/js/robinhood_fables_ranges.js: every Fables range holding
+ * liquidity at one block, for every pool in the registry.
+ *
+ * Ranges come from PoolManager state alone (tick bitmap, tick liquidity and the
+ * hook's positions, see exhaustiveRanges), all read at one pinned block, so the
+ * result does not depend on log history. Each range is then checked against the
+ * hook's own share count at the same block.
+ *
+ * The pages read Deposited logs forward from this block, so a newer checkpoint
+ * only shortens that read; an older one is still complete.
+ *
+ *   npm run checkpoint:fables
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { ethers } from 'ethers'
+import * as fables from '../src/js/fables_ranges.mjs'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+
+const rpc = process.env.ROBINHOOD_RPC || 'https://rpc.mainnet.chain.robinhood.com'
+const registry = '0x159A113E012593D9B3cC63ad45E30F0467e13Ef3'
+const multicall = '0xcA11bde05977b3631167028862bE2a173976CA11'
+const output = path.join(here, '../src/js/robinhood_fables_ranges.js')
+const registryInterface = new ethers.utils.Interface(['function allPools() view returns(tuple(tuple(address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key,bytes32 id,bool active)[])'])
+const hookInterface = new ethers.utils.Interface(['function poolManager() view returns(address)', 'function rangeState(uint256) view returns(uint128 totalShares)'])
+const managerInterface = new ethers.utils.Interface(fables.managerAbi)
+const multicallInterface = new ethers.utils.Interface(['function aggregate3((address target,bool allowFailure,bytes callData)[] calls) view returns((bool success,bytes returnData)[] returnData)'])
+
+let id = 0
+async function request (method, params) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const response = await fetch(rpc, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) })
+      if (response.status === 429 || response.status >= 500) throw Object.assign(new Error('HTTP ' + response.status), { transient: true })
+      const body = await response.json()
+      if (body.error) throw Object.assign(new Error(body.error.message), { rpc: true })
+      return body.result
+    } catch (error) {
+      if (error.rpc || attempt >= 5) throw error
+      await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt))
+    }
+  }
+}
+
+async function snapshot (block) {
+  const tag = ethers.utils.hexValue(block)
+  const call = (to, data) => request('eth_call', [{ to, data }, tag])
+  const pools = registryInterface.decodeFunctionResult('allPools', await call(registry, registryInterface.encodeFunctionData('allPools')))[0]
+    .map(entry => ({ id: entry.id.toLowerCase(), hook: entry.key.hooks, tickSpacing: Number(entry.key.tickSpacing) }))
+  const manager = hookInterface.decodeFunctionResult('poolManager', await call(pools[0].hook, hookInterface.encodeFunctionData('poolManager')))[0]
+  const extsload = async slots => managerInterface.decodeFunctionResult('extsload', await call(manager, managerInterface.encodeFunctionData('extsload', [slots])))[0]
+  const result = {}
+  let total = 0
+  for (const pool of pools) {
+    const started = Date.now()
+    const ranges = await fables.exhaustiveRanges({ pool, extsload, chunk: 8000 })
+    // Each range's v4 liquidity must equal the hook's share count for it.
+    const calls = ranges.map(range => ({ target: pool.hook, allowFailure: false, callData: hookInterface.encodeFunctionData('rangeState', [fables.rangeId(pool.id, range.tickLower, range.tickUpper)]) }))
+    for (let start = 0; start < calls.length; start += 300) {
+      const values = multicallInterface.decodeFunctionResult('aggregate3', await call(multicall, multicallInterface.encodeFunctionData('aggregate3', [calls.slice(start, start + 300)])))[0]
+      values.forEach(function (value, offset) {
+        const shares = hookInterface.decodeFunctionResult('rangeState', value.returnData)[0]
+        const range = ranges[start + offset]
+        if (!shares.eq(range.liquidity)) throw new Error('Range ' + range.tickLower + '..' + range.tickUpper + ' of ' + pool.id + ' holds ' + range.liquidity + ' liquidity but ' + shares + ' shares.')
+      })
+    }
+    result[pool.id] = ranges.map(range => [range.tickLower, range.tickUpper])
+    total += ranges.length
+    console.log(pool.id.slice(0, 10) + ' ' + String(ranges.length).padStart(4) + ' ranges ' + (Date.now() - started) + 'ms')
+  }
+  return { pools: result, total }
+}
+
+function render (block, pools) {
+  const lines = Object.keys(pools).sort().map(poolId => '    ' + JSON.stringify(poolId) + ': ' + JSON.stringify(pools[poolId]))
+  return '/* Every Fables range holding liquidity at `block`, by pool id, as [tickLower, tickUpper].\n' +
+    ' * Generated by build-tools/fables-ranges-checkpoint.mjs; fables_ranges.mjs reads forward from it. */\n' +
+    'module.exports = {\n  block: ' + block + ',\n  pools: {\n' + lines.join(',\n') + '\n  }\n}\n'
+}
+
+;(async function main () {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    // The public RPC serves state only a few thousand blocks back, so pin the
+    // block and start again if the read outlives it.
+    const block = Number(await request('eth_blockNumber', []))
+    try {
+      const { pools, total } = await snapshot(block)
+      fs.writeFileSync(output, render(block, pools))
+      console.log('Wrote ' + total + ' ranges in ' + Object.keys(pools).length + ' pools at block ' + block + ' to ' + path.relative(process.cwd(), output))
+      return
+    } catch (error) {
+      if (!/historical state|missing trie node|header not found/i.test(error.message)) throw error
+      console.warn('State at ' + block + ' expired; retrying.')
+    }
+  }
+  throw new Error('Could not finish within the RPC state window.')
+})().catch(error => { console.error(error.message || error); process.exit(1) })
