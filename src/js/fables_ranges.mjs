@@ -357,6 +357,8 @@ function cacheRead (storage, key) {
 }
 
 // A read that finishes after a newer one (another tab) leaves the newer copy.
+// Best effort: tabs share no lock, so two writes can still cross. The older
+// copy is still complete at its block and only makes the next log read longer.
 function cacheWrite (storage, key, value) {
   if (!validCheckpoint(value)) return
   const stored = cacheRead(storage, key)
