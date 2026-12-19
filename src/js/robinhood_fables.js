@@ -1,5 +1,7 @@
 /* Fables on Robinhood Chain: direct registry, Uniswap v4 state, RPC, and EIP-1193. */
 const { ethers } = require('ethers')
+const fables = require('./fables_ranges.mjs')
+const rangeCheckpoint = require('./robinhood_fables_ranges.js')
 
 document.addEventListener('DOMContentLoaded', function () { FablesPage.start().catch(FablesPage.fatal) })
 
@@ -24,16 +26,15 @@ const FablesPage = (function () {
   const maxUint128 = ethers.BigNumber.from(2).pow(128).sub(1)
   const zeroAddress = ethers.constants.AddressZero
   const sessionNames = ['open', 'overnight', 'closed']
-  const depositedTopic = ethers.utils.id('Deposited(address,uint256,uint128)')
-  const withdrawnTopic = ethers.utils.id('Withdrawn(address,uint256,uint128)')
-  const feesTopic = ethers.utils.id('FeesCollected(uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint128,uint128,uint64,uint64)')
-  const transferTopic = ethers.utils.id('Transfer(address,address,address,uint256,uint256)')
+  const rangeCacheKey = 'robinhood-fables-ranges-v1'
+  // Above this many reads, a pool missing from the range checkpoint is left
+  // unread rather than searched pair by pair in the browser.
+  const rangeSearchBudget = 40000
   const poolKeyType = '(address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks)'
   const erc20Abi = ['function symbol() view returns(string)', 'function decimals() view returns(uint8)']
   const registryAbi = ['function activePools() view returns(tuple(tuple(address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key,bytes32 id,bool active)[])']
   const hookAbi = [
     'function poolManager() view returns(address)',
-    'function rangeState(uint256) view returns(uint128 liquidity)',
     'function rangeKey(uint256) view returns(' + poolKeyType + ' key,int24 tickLower,int24 tickUpper,bool exists)',
     'function balanceOf(address,uint256) view returns(uint256)',
     'function userPosition(uint256,address) view returns(tuple(uint128 staked,uint128 owed0,uint128 owed1,uint256 checkpoint0X128,uint256 checkpoint1X128,uint256 stakedCheckpoint0X128,uint256 stakedCheckpoint1X128,uint256 forgone0,uint256 forgone1))',
@@ -46,7 +47,7 @@ const FablesPage = (function () {
     'function claimFees(' + poolKeyType + ' key,int24 tickLower,int24 tickUpper,address recipient,uint16 walk)',
     'function withdraw(' + poolKeyType + ' key,int24 tickLower,int24 tickUpper,uint128 liquidity,address recipient,uint128 amount0Min,uint128 amount1Min,uint256 deadline)'
   ]
-  const managerAbi = ['function extsload(bytes32,uint256) view returns(bytes32[])']
+  const managerAbi = ['function extsload(bytes32,uint256) view returns(bytes32[])', 'function extsload(bytes32[]) view returns(bytes32[])']
   const multiAbi = ['function aggregate3((address target,bool allowFailure,bytes callData)[] calls) view returns((bool success,bytes returnData)[] returnData)']
   const erc20 = new ethers.utils.Interface(erc20Abi)
   const registry = new ethers.utils.Interface(registryAbi)
@@ -55,7 +56,7 @@ const FablesPage = (function () {
   const state = {
     rpc: null, pools: [], tokens: new Map(), prices: new Map(), confidence: new Map(),
     poolManager: null, head: null, headTime: null, feeFrom: null, feeSeconds: feeWindowSeconds,
-    positions: [], showZero: false,
+    positions: [], showZero: false, rangePools: new Map(),
     eip1193: null, account: null, walletChain: null, boundProviders: new WeakSet(), reownUnsubscribe: null,
     action: null, sending: false, status: '', spinner: null
   }
@@ -92,8 +93,12 @@ const FablesPage = (function () {
   // reach the give-up threshold. Both reset on any success.
   const throttle = { until: 0, streak: 0, refusals: 0 }
 
+  // A JSON-RPC error in the body is the node's answer, not a lost response.
+  function rpcAnswered (error) { return Boolean(error && error.error && typeof error.error.code === 'number') }
+
   function isTransportFailure (error) {
     if (!error) return false
+    if (rpcAnswered(error)) return /too many requests|rate limit/i.test(fables.rpcMessage(error))
     if (['SERVER_ERROR', 'NETWORK_ERROR', 'TIMEOUT'].includes(error.code)) return true
     const message = String(error.message || '')
     return message.includes('Failed to fetch') || message.includes('missing response') || message.includes('NetworkError')
@@ -112,6 +117,8 @@ const FablesPage = (function () {
       if (wait > 0) await pause(wait)
       try { const value = await fn(); throttle.streak = 0; throttle.refusals = 0; return value } catch (error) {
         lastError = error
+        // A span or result-count refusal is answered by reading less, not by asking again.
+        if (fables.isLogLimit(error)) throw error
         if (isTransportFailure(error)) noteThrottled()
         if (attempt + 1 < total) await pause(250 * (2 ** attempt))
       }
@@ -173,6 +180,21 @@ const FablesPage = (function () {
     }, 3)
   }
 
+  async function extsload (slots) {
+    const raw = await retryRpc(() => state.rpc.call({ to: state.poolManager, data: manager.encodeFunctionData('extsload(bytes32[])', [slots]) }), 3)
+    return manager.decodeFunctionResult('extsload(bytes32[])', raw)[0]
+  }
+
+  async function rangeKeys (hookAddress, ids) {
+    const values = await batch(ids.map(id => ({ target: hookAddress, iface: hook, method: 'rangeKey', args: [id], fallback: null, decode: value => value })))
+    if (values.incomplete) throw new Error('Range key read incomplete.')
+    return values
+  }
+
+  const rangeIo = { getLogs, extsload, rangeKeys }
+
+  function storage () { try { return window.localStorage || null } catch (_) { return null } }
+
   async function discover () {
     setStatus('Pools · registry')
     const head = await retryRpc(() => state.rpc.getBlock('latest'), 3)
@@ -186,8 +208,8 @@ const FablesPage = (function () {
         token0: entry.key.currency0, token1: entry.key.currency1,
         tickSpacing: Number(entry.key.tickSpacing),
         ranges: [], liquidity: null, sqrtPrice: NaN, tick: null,
-        amounts: [NaN, NaN], tvl: NaN, fee0: 0, fee1: 0, feeUsd: NaN, apr: NaN,
-        maxFee: null, floorFee: null, paused: false, rangeCount: 0, ready: false,
+        amounts: [NaN, NaN], tvl: NaN, fee0: 0, fee1: 0, feeReady: false, feeUsd: NaN, apr: NaN,
+        maxFee: null, floorFee: null, paused: false, ready: false,
         session: null, openSec: null, closeSec: null
       }
     })
@@ -222,7 +244,7 @@ const FablesPage = (function () {
     const calls = []
     state.pools.forEach(function (pool) {
       const slot = ethers.utils.keccak256(ethers.utils.defaultAbiCoder.encode(['bytes32', 'uint256'], [pool.id, poolsSlot]))
-      calls.push({ target: state.poolManager, iface: manager, method: 'extsload', args: [slot, 4], fallback: null })
+      calls.push({ target: state.poolManager, iface: manager, method: 'extsload(bytes32,uint256)', args: [slot, 4], fallback: null })
       calls.push({ target: pool.hook, iface: hook, method: 'maxFee', args: [pool.id], fallback: null })
       calls.push({ target: pool.hook, iface: hook, method: 'pokeFloor', args: [pool.id], fallback: null })
       calls.push({ target: pool.hook, iface: hook, method: 'paused', fallback: false })
@@ -254,52 +276,62 @@ const FablesPage = (function () {
     return [liquidity * (sb - sqrtPrice) / (sqrtPrice * sb), liquidity * (sqrtPrice - sa)]
   }
 
-  // Every Fables range is announced by a Deposited or Withdrawn event on its
-  // own pool hook, so one full-history log read per hook enumerates the pool
-  // exactly. The same read carries the FeesCollected history used for the
-  // realized fee window.
-  async function loadPoolRanges (pool) {
-    const logs = await getLogs({ address: pool.hook, fromBlock: 0, toBlock: state.head, topics: [[depositedTopic, withdrawnTopic, feesTopic]] })
-    const ids = [...new Set(logs.filter(log => log.topics[0] !== feesTopic).map(log => log.topics[2]))]
-    pool.rangeCount = ids.length
-    const calls = []
-    ids.forEach(id => calls.push({ target: pool.hook, iface: hook, method: 'rangeState', args: [id], fallback: null }, { target: pool.hook, iface: hook, method: 'rangeKey', args: [id], fallback: null, decode: value => value }))
-    const values = await batch(calls)
-    // Without this the pool falls through to ready with no ranges, and renders
-    // as 0 ranges / $0 TVL rather than as a pool we could not read.
-    if (values.incomplete) throw new Error('Range read incomplete for ' + pool.id)
-    pool.ranges = ids.map(function (id, index) {
-      const liquidity = values[index * 2]; const key = values[index * 2 + 1]
-      if (!liquidity || !key || !key.exists) return null
-      const range = { id, pool, tickLower: key.tickLower, tickUpper: key.tickUpper, liquidity }
-      return range
-    }).filter(range => range && !range.liquidity.isZero())
+  function applyRanges (pool, ranges) {
     const decimals0 = token(pool.token0).decimals; const decimals1 = token(pool.token1).decimals
     let amount0 = 0; let amount1 = 0
-    pool.ranges.forEach(function (range) {
+    pool.ranges = ranges.map(function (value) {
+      const range = { id: value.id, pool, tickLower: value.tickLower, tickUpper: value.tickUpper, liquidity: value.liquidity }
       const parts = rangeAmounts(Number(range.liquidity.toString()), pool.sqrtPrice, range.tickLower, range.tickUpper)
       range.amount0 = parts[0] / Math.pow(10, decimals0); range.amount1 = parts[1] / Math.pow(10, decimals1)
       amount0 += range.amount0; amount1 += range.amount1
+      return range
     })
     pool.amounts = [amount0, amount1]
-    let fee0 = 0; let fee1 = 0
-    logs.forEach(function (log) {
-      if (log.topics[0] !== feesTopic || log.blockNumber < state.feeFrom) return
-      const data = log.data.slice(2)
-      fee0 += Number(ethers.BigNumber.from('0x' + data.slice(0, 64)).toString()) / Math.pow(10, decimals0)
-      fee1 += Number(ethers.BigNumber.from('0x' + data.slice(64, 128)).toString()) / Math.pow(10, decimals1)
-    })
-    pool.fee0 = fee0; pool.fee1 = fee1; pool.ready = true
   }
 
+  // Live ranges come from the range checkpoint, this browser's newer copy of it,
+  // and Deposited logs since, each confirmed against PoolManager state; see
+  // fables_ranges.mjs. A pool whose hook could not be read stays unready rather
+  // than showing no ranges.
   async function loadRanges () {
-    let done = 0
-    await limited(state.pools, 3, async function (pool) {
-      try { await loadPoolRanges(pool) } catch (error) { pool.ready = false; console.warn('Fables range read failed for ' + pool.id, errText(error)) }
-      done += 1; setStatus('Ranges · ' + done + '/' + state.pools.length); compute(); render()
+    setStatus('Ranges')
+    const pools = state.pools.map(pool => ({ id: pool.id, hook: pool.hook, tickSpacing: pool.tickSpacing }))
+    const store = storage()
+    const cached = store ? fables.cacheRead(store, rangeCacheKey) : null
+    const result = await fables.discoverRanges({
+      pools, head: state.head, checkpoints: [rangeCheckpoint, cached], io: rangeIo, budget: rangeSearchBudget,
+      onProgress: progress => setStatus('Ranges · ' + (progress.stage === 'logs' ? progress.done + '/' + progress.total : progress.total))
     })
+    state.rangePools = new Map()
+    state.pools.forEach(function (pool) {
+      const entry = result.pools.get(lower(pool.id))
+      if (!entry || !entry.ok) { pool.ready = false; pool.ranges = []; console.warn('Fables range read failed for ' + pool.id, entry ? errText(entry.error) : ''); return }
+      applyRanges(pool, entry.ranges)
+      pool.ranges.forEach(range => state.rangePools.set(range.id, lower(pool.id)))
+      pool.ready = true
+    })
+    if (result.checkpoint && store) fables.cacheWrite(store, rangeCacheKey, result.checkpoint)
+    compute(); render()
     const failed = state.pools.filter(pool => !pool.ready).length
-    if (failed) setStatus(failed + ' of ' + state.pools.length + ' pools could not be read.', 'error')
+    if (failed) setStatus(failed + ' of ' + state.pools.length + ' pools could not be read.', 'error'); else if (state.status.indexOf('Ranges') === 0) setStatus('')
+  }
+
+  async function loadFees () {
+    const ready = state.pools.filter(pool => pool.ready)
+    if (!ready.length) return
+    const totals = await fables.loadFees({
+      pools: ready.map(pool => ({ id: pool.id, hook: pool.hook })), fromBlock: state.feeFrom, head: state.head, io: rangeIo, poolOfRange: state.rangePools,
+      onProgress: progress => { if (!state.status || state.status.indexOf('Fees') === 0) setStatus('Fees · ' + progress.done + '/' + progress.total) }
+    })
+    ready.forEach(function (pool) {
+      const entry = totals.get(lower(pool.id))
+      const decimals0 = token(pool.token0).decimals; const decimals1 = token(pool.token1).decimals
+      pool.feeReady = Boolean(entry) && decimals0 !== null && decimals1 !== null
+      pool.fee0 = pool.feeReady ? amountNum(entry.raw0, decimals0) : 0
+      pool.fee1 = pool.feeReady ? amountNum(entry.raw1, decimals1) : 0
+    })
+    compute(); render()
+    if (state.status.indexOf('Fees') === 0) setStatus('')
   }
 
   async function measureFeeWindow () {
@@ -334,7 +366,7 @@ const FablesPage = (function () {
       const price0 = state.prices.get(lower(pool.token0)); const price1 = state.prices.get(lower(pool.token1))
       pool.price0 = price0; pool.price1 = price1
       pool.tvl = pool.ready && finite(price0) && finite(price1) ? pool.amounts[0] * price0 + pool.amounts[1] * price1 : NaN
-      pool.feeUsd = pool.ready && finite(price0) && finite(price1) ? pool.fee0 * price0 + pool.fee1 * price1 : NaN
+      pool.feeUsd = pool.ready && pool.feeReady && finite(price0) && finite(price1) ? pool.fee0 * price0 + pool.fee1 * price1 : NaN
       pool.apr = finite(pool.feeUsd) && finite(pool.tvl) && pool.tvl > 0 ? pool.feeUsd * secondsPerYear / state.feeSeconds / pool.tvl * 100 : NaN
     })
     state.positions.forEach(function (position) {
@@ -363,7 +395,7 @@ const FablesPage = (function () {
     const node = byId('fables-summary'); if (!node) return
     const tvl = state.pools.reduce((sum, pool) => sum + (finite(pool.tvl) ? pool.tvl : 0), 0)
     const fees = state.pools.reduce((sum, pool) => sum + (finite(pool.feeUsd) ? pool.feeUsd : 0), 0)
-    const ready = state.pools.filter(pool => pool.ready).length
+    const priced = state.pools.filter(pool => finite(pool.tvl)).length
     const scheduled = state.pools.filter(pool => pool.session !== null)
     const alwaysOn = state.pools.filter(pool => pool.ready && pool.openSec === null).length
     let calendar = ''
@@ -374,7 +406,7 @@ const FablesPage = (function () {
         ' (' + clock(first.openSec) + '–' + clock(first.closeSec) + ' ET)'
     }
     if (alwaysOn) calendar += ' · ' + alwaysOn + ' always-on'
-    node.textContent = 'Fables TVL ' + usd(tvl) + ' · ' + ready + '/' + state.pools.length + ' pools priced · fees ' + usd(fees) + ' / ' + Math.round(state.feeSeconds / 86400) + 'd' + calendar
+    node.textContent = 'Fables TVL ' + usd(tvl) + ' · ' + priced + '/' + state.pools.length + ' pools priced · fees ' + usd(fees) + ' / ' + Math.round(state.feeSeconds / 86400) + 'd' + calendar
   }
 
   function renderPools () {
@@ -383,7 +415,7 @@ const FablesPage = (function () {
     visible.sort((a, b) => (b.tvl || 0) - (a.tvl || 0))
     if (!visible.length) return
     const table = e('table', { className: 'fables-table' })
-    addHeader(table, ['Pool', 'Price', 'TVL', 'Fee APR (' + Math.round(state.feeSeconds / 86400) + 'd)', 'Fees / ' + Math.round(state.feeSeconds / 86400) + 'd', 'Liquidity', 'Ranges', 'Fee band'])
+    addHeader(table, ['Pool', 'Price', 'TVL', 'Fee APR (' + Math.round(state.feeSeconds / 86400) + 'd)', 'Fees / ' + Math.round(state.feeSeconds / 86400) + 'd', 'Liquidity', 'Ranges in / all', 'Fee band'])
     const body = e('tbody')
     visible.forEach(function (pool) {
       const row = e('tr'); const name = e('td')
@@ -395,7 +427,7 @@ const FablesPage = (function () {
       addCell(row, percent(pool.apr), finite(pool.apr) ? '' : 'fables-unpriced')
       addCell(row, usd(pool.feeUsd))
       addCell(row, compact(pool.amounts[0]) + ' ' + token(pool.token0).symbol + '\n' + compact(pool.amounts[1]) + ' ' + token(pool.token1).symbol)
-      addCell(row, String(pool.ranges.length) + ' / ' + pool.rangeCount)
+      addCell(row, pool.ranges.filter(range => inRange(pool, range)).length + ' / ' + pool.ranges.length)
       addCell(row, bps(pool.floorFee) + ' – ' + bps(pool.maxFee))
       body.appendChild(row)
     })
@@ -435,56 +467,31 @@ const FablesPage = (function () {
 
   function render () { renderWallet(); renderSummary(); renderPools(); renderPositions(); const toggle = byId('fables-zero-toggle'); if (toggle) toggle.textContent = state.showZero ? '[ hide zero APR ]' : '[ show zero APR ]' }
 
-  // A wallet's ranges are found from its own Deposited and incoming Transfer
-  // logs across every hook, so only the ranges it has touched are read back
-  // rather than the whole registry.
+  // Shares can only exist in a range that holds liquidity, so a wallet's
+  // positions are its balances across every live range.
   async function loadPositions () {
     state.positions = []
     if (!state.account || !correctChain()) { renderPositions(); return }
     setStatus('Wallet · ranges')
-    const hooks = state.pools.map(pool => pool.hook)
-    const account = ethers.utils.hexZeroPad(state.account, 32).toLowerCase()
-    const [deposits, transfers] = await Promise.all([
-      getLogs({ address: hooks, fromBlock: 0, toBlock: state.head, topics: [depositedTopic, account] }),
-      getLogs({ address: hooks, fromBlock: 0, toBlock: state.head, topics: [transferTopic] })
-    ])
-    const byHook = new Map(state.pools.map(pool => [lower(pool.hook), pool]))
-    const candidates = new Map()
-    // ERC-6909 Transfer indexes caller, sender and id; the receiver is the first
-    // data word, so incoming and minted shares cannot be selected by topic and
-    // have to be matched here instead.
-    const touchesAccount = function (log) {
-      const owner = lower(state.account)
-      const sender = log.topics[2] ? lower('0x' + log.topics[2].slice(26)) : null
-      const receiver = log.data && log.data.length >= 66 ? lower('0x' + log.data.slice(26, 66)) : null
-      return sender === owner || receiver === owner
-    }
-    deposits.concat(transfers).forEach(function (log) {
-      const pool = byHook.get(lower(log.address)); if (!pool) return
-      if (log.topics[0] === transferTopic && !touchesAccount(log)) return
-      const id = log.topics[0] === depositedTopic ? log.topics[2] : log.topics[3]
-      if (id) candidates.set(lower(log.address) + ':' + id, { pool, id })
-    })
-    const list = [...candidates.values()]
-    if (!list.length) { setStatus(''); renderPositions(); return }
-    const calls = []
-    list.forEach(entry => calls.push(
-      { target: entry.pool.hook, iface: hook, method: 'balanceOf', args: [state.account, entry.id], fallback: null },
-      { target: entry.pool.hook, iface: hook, method: 'userPosition', args: [entry.id, state.account], fallback: null },
-      { target: entry.pool.hook, iface: hook, method: 'rangeKey', args: [entry.id], fallback: null, decode: value => value }
-    ))
-    const values = await batch(calls)
-    state.positions = list.map(function (entry, index) {
-      const shares = values[index * 3]; const user = values[index * 3 + 1]; const key = values[index * 3 + 2]
-      if (!shares || shares.isZero() || !key || !key.exists) return null
+    const account = state.account
+    const list = state.pools.filter(pool => pool.ready).flatMap(pool => pool.ranges)
+    const balances = await batch(list.map(range => ({ target: range.pool.hook, iface: hook, method: 'balanceOf', args: [account, range.id], fallback: null })))
+    if (account !== state.account) return
+    const held = list.map((range, index) => ({ range, shares: balances[index] })).filter(entry => entry.shares && !entry.shares.isZero())
+    const users = await batch(held.map(entry => ({ target: entry.range.pool.hook, iface: hook, method: 'userPosition', args: [entry.range.id, account], fallback: null })))
+    if (account !== state.account) return
+    state.positions = held.map(function (entry, index) {
+      const range = entry.range; const user = users[index]
       return {
-        id: entry.id, pool: entry.pool, shares, tickLower: key.tickLower, tickUpper: key.tickUpper,
+        id: range.id, pool: range.pool, shares: entry.shares, tickLower: range.tickLower, tickUpper: range.tickUpper,
         owed0: user ? user.owed0 : ethers.constants.Zero, owed1: user ? user.owed1 : ethers.constants.Zero,
         amount0: NaN, amount1: NaN, value: NaN, owedUsd: NaN
       }
-    }).filter(Boolean)
+    })
+    compute()
     state.positions.sort((a, b) => (b.value || 0) - (a.value || 0))
-    compute(); renderPositions(); setStatus('')
+    renderPositions()
+    if (balances.incomplete || users.incomplete) setStatus('Some wallet ranges could not be read.', 'error'); else if (state.status.indexOf('Wallet') === 0) setStatus('')
   }
 
   function requireWallet () { if (!state.account || !state.eip1193) throw new Error('Connect wallet.'); if (!correctChain()) throw new Error('Switch to Robinhood Chain.') }
@@ -571,7 +578,9 @@ const FablesPage = (function () {
   async function refreshAfterAction () {
     const dialog = byId('fables-action-dialog'); if (dialog && dialog.open) dialog.close()
     state.action = null
-    await loadPoolState(); await limited(state.pools, 3, loadPoolRanges); compute(); render(); await loadPositions()
+    const head = await retryRpc(() => state.rpc.getBlock('latest'), 3)
+    if (head && head.number > state.head) state.head = head.number
+    await loadPoolState(); await loadRanges(); await loadPositions()
   }
 
   function bindProvider (provider) {
@@ -628,12 +637,12 @@ const FablesPage = (function () {
 
   async function load () {
     await discover(); await loadChainConfig(); await loadTokens(); await loadPoolState()
-    await measureFeeWindow(); compute(); render(); await loadRanges(); compute(); render()
+    await measureFeeWindow(); compute(); render(); await loadRanges()
   }
 
   async function refresh () {
     state.pools = []; state.tokens = new Map(); render(); loading(true)
-    await load(); await loadPositions(); loading(false); if (state.status.indexOf('Ranges') === 0 || state.status.indexOf('Pools') === 0) setStatus('')
+    await load(); await loadPositions(); await loadFees(); loading(false); if (['Ranges', 'Pools', 'Fees'].some(prefix => state.status.indexOf(prefix) === 0)) setStatus('')
   }
 
   function bindUi () {
@@ -651,8 +660,9 @@ const FablesPage = (function () {
     await load()
     await passive
     await loadPositions()
+    await loadFees()
     loading(false)
-    if (state.status.indexOf('Ranges') === 0 || state.status.indexOf('Pools') === 0 || state.status.indexOf('Wallet') === 0) setStatus('')
+    if (['Ranges', 'Pools', 'Wallet', 'Fees'].some(prefix => state.status.indexOf(prefix) === 0)) setStatus('')
     render()
   }
 

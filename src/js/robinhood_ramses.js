@@ -20,6 +20,7 @@ const RamsesPage = (function () {
   const minPrice = 1e-12
   const maxPrice = 1e12
   const v3CreatedTopic = ethers.utils.id('PoolCreated(address,address,uint24,int24,address)')
+  const v3LogSpan = 10000000
   const swapTopics = {
     v2: ethers.utils.id('Swap(address,uint256,uint256,uint256,uint256,address)'),
     v3: ethers.utils.id('Swap(address,address,int256,int256,uint160,uint128,int24)'),
@@ -155,8 +156,9 @@ const RamsesPage = (function () {
     })
     state.pools = [...pools.values()]
     render()
+    // One address and one topic: the RPC allows 10,000,000 blocks per filter.
     const ranges = []
-    for (let from = v3Registry.checkpoint + 1; from <= state.head; from += 1000000) ranges.push([from, Math.min(state.head, from + 999999)])
+    for (let from = v3Registry.checkpoint + 1; from <= state.head; from += v3LogSpan) ranges.push([from, Math.min(state.head, from + v3LogSpan - 1)])
     const v3LogGroups = await limited(ranges, 3, range => getLogs({ address: address.v3Factory, topics: [v3CreatedTopic], fromBlock: range[0], toBlock: range[1] }))
     ;[].concat(...v3LogGroups).forEach(function (log) { try { const value = created.parseLog(log).args; pools.set(lower(value.pool), { type: 'v3', address: ethers.utils.getAddress(value.pool), token0: value.token0, token1: value.token1, initialFee: Number(value.fee), tickSpacing: Number(value.tickSpacing), created: log.blockNumber, ready: false, fee0: ethers.constants.Zero, fee1: ethers.constants.Zero }) } catch (_) {} })
     state.pools = [...pools.values()]
