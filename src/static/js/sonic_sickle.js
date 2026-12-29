@@ -14,7 +14,8 @@ const SLIPSTREAM_NFT_MANAGER_ADDRESS_5 = "0x661782394B845D61dDc9f18cAD9C374C1E52
 const SLIPSTREAM_NFT_MANAGER_ADDRESS_6 = "0x743E03cceB4af2efA3CC76838f6E8B50B63F184c";
 
 const SONIC_SICKLE_NFT_MANAGERS = [
-  { name: "SHADOW", address: SLIPSTREAM_NFT_MANAGER_ADDRESS_1, family: "ramsesV3" },
+  // gaugeVoter: the Voter that tells whether a pool has a gauge (a gauge pays the Sickle that holds the NFT, and keeps the LP fees)
+  { name: "SHADOW", address: SLIPSTREAM_NFT_MANAGER_ADDRESS_1, family: "ramsesV3", gaugeVoter: "0x9f59398d0a397b2eeb8a6123a6c7295cb0b0062d" },
   { name: "SWAPX", address: SLIPSTREAM_NFT_MANAGER_ADDRESS_2, family: "algebraIntegralNoDeployer" },
   { name: "WAGMI", address: SLIPSTREAM_NFT_MANAGER_ADDRESS_3, family: "univ3" },
   { name: "NINEMM", address: SLIPSTREAM_NFT_MANAGER_ADDRESS_4, family: "univ3" },

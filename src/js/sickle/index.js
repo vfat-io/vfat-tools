@@ -8,7 +8,8 @@
  * - Local calldata for no-swap NFT actions (see builder.js)
  */
 
-import { sickle, NftPool, Pool, QuoteAPI } from '@vfat-io/sickle-sdk'
+// SDK 0.1.0 exports the on-chain helper object as `Sickle`; it stays exported here as `sickle` (window.Sickle.sdk).
+import { Sickle as sickle, NftPool, Pool, QuoteAPI } from '@vfat-io/sickle-sdk'
 import * as SickleUtils from './utils.js'
 import * as lpWithdraw from './lp-withdraw.js'
 import * as lpCompound from './lp-compound.js'

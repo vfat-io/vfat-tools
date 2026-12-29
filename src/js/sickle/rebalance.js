@@ -4,8 +4,9 @@
  * Automatically rebalances NFT positions to current price while preserving the original margin settings
  */
 
-import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId } from './utils.js'
+import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId, notifyUser } from './utils.js'
 import { canSwapLocallyFor, buildRebalance } from './builder.js'
+import { isNftStrategyWhitelisted } from './whitelist.js'
 
 /**
  * Rebalance an NFT position to center it around the current price
@@ -89,16 +90,17 @@ Proceed with rebalance?`
     console.log('Passing margins: min:', marginLowerPercent, 'max:', adjustedMaxMargin)
 
     let callData
-    if (canSwapLocallyFor(chainId, poolData)) {
+    if (canSwapLocallyFor(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
         callData = await buildRebalance({
           chainId, poolData, nftId, provider,
           minPricePercentage: marginLowerPercent,
           maxPricePercentage: adjustedMaxMargin,
-          account: walletAddress
+          account: walletAddress,
+          onNotice: notifyUser
         })
       } catch (error) {
-        if (!window.Sickle?.NftPool) throw error
+        if (error?.userFacing || !window.Sickle?.NftPool) throw error
         console.warn('Local rebalance build failed, falling back to the Sickle SDK:', error)
       }
     }

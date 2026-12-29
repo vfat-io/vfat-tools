@@ -4,8 +4,9 @@
  * Compounds rewards back into the NFT position to increase liquidity
  */
 
-import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId } from './utils.js'
+import { OperationType, describeError, initializeWalletProvider, encodeTransactionData, simulateTransaction, sendTransaction, waitForTransaction, handleTransactionReceipt, normalizeSicklePoolId, notifyUser } from './utils.js'
 import { canSwapLocallyFor, buildCompound } from './builder.js'
+import { isNftStrategyWhitelisted } from './whitelist.js'
 
 /**
  * Compound NFT position rewards back into the position
@@ -36,11 +37,11 @@ Proceed with compound?`
     }
 
     let callData
-    if (canSwapLocallyFor(chainId, poolData)) {
+    if (canSwapLocallyFor(chainId, poolData) && await isNftStrategyWhitelisted(chainId, provider)) {
       try {
-        callData = await buildCompound({ chainId, poolData, nftId, provider })
+        callData = await buildCompound({ chainId, poolData, nftId, provider, account: walletAddress, onNotice: notifyUser })
       } catch (error) {
-        if (!window.Sickle?.NftPool) throw error
+        if (error?.userFacing || !window.Sickle?.NftPool) throw error
         console.warn('Local compound build failed, falling back to the Sickle SDK:', error)
       }
     }

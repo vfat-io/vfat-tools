@@ -18,8 +18,12 @@ import {
   planZapIn,
   planHarvest,
   readNftSettings,
+  nftWithdrawalMinimum,
+  planRemoval,
 } from '../src/js/sickle/builder.js'
 import { quoteSwap } from '../src/js/sickle/swap.js'
+import { isNftStrategyWhitelisted, clearWhitelistCache } from '../src/js/sickle/whitelist.js'
+import { SICKLE_CHAINS } from '../src/js/sickle/chains.js'
 import {
   computeUnclaimedFeesFromGrowth,
   parseTokenIdFromNftTxRow,
@@ -176,6 +180,103 @@ test('proxy /api/swap-quote preserves priced $0 output and rejects zero amountOu
   })
 })
 
+test('proxy /api/merkl-rewards returns cumulative proofs of the requested chain only', async () => {
+  const proof = '0x' + 'ab'.repeat(32)
+  const calls = []
+  const upstreamBody = [
+    { chain: { id: 8453 }, rewards: [{ amount: '5', token: { address: ADDR_A }, proofs: [proof] }] },
+    {
+      chain: { id: 10 },
+      rewards: [
+        { amount: '784', claimed: '700', token: { address: ADDR_A }, proofs: [proof, proof] },
+        { amount: '0', token: { address: ADDR_B }, proofs: [] },
+        { amount: '9', token: { address: ADDR_C }, proofs: [] },
+      ],
+    },
+  ]
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, headers: init.headers })
+    return new Response(JSON.stringify(upstreamBody), { status: 200 })
+  }
+  await withServer(createProxyHandler({ env: { MERKL_API_KEY: 'k' }, fetch: fakeFetch }), async (base) => {
+    const resp = await fetch(`${base}/api/merkl-rewards?chainid=10&address=${ADDR_C}`)
+    assert.equal(resp.status, 200)
+    assert.equal(resp.headers.get('cache-control'), 'no-store')
+    assert.deepEqual(await resp.json(), {
+      rewards: [
+        { token: ADDR_A, amount: '784', proofs: [proof, proof] },
+        { token: ADDR_C, amount: '9', proofs: [] },
+      ],
+    })
+    assert.equal(calls[0].url, `https://api.merkl.xyz/v4/users/${ADDR_C}/rewards?chainId=10`)
+    assert.equal(calls[0].headers['x-api-key'], 'k')
+  })
+
+  upstreamBody.length = 0
+  await withServer(createProxyHandler({ env: {}, fetch: async (url, init) => {
+    assert.equal(init.headers['x-api-key'], undefined)
+    return new Response('[]', { status: 200 })
+  } }), async (base) => {
+    const resp = await fetch(`${base}/api/merkl-rewards?chainid=10&address=${ADDR_C}`)
+    assert.equal(resp.status, 200)
+    assert.deepEqual(await resp.json(), { rewards: [] })
+  })
+})
+
+test('proxy /api/merkl-rewards answers 502 on malformed entries or upstream failure', async () => {
+  const proof = '0x' + 'ab'.repeat(32)
+  const good = { amount: '1', token: { address: ADDR_A }, proofs: [proof] }
+  const malformed = [
+    { ...good, amount: '1.5' },
+    { ...good, amount: 1 },
+    { ...good, token: { address: '0x12' } },
+    { ...good, proofs: ['0x12'] },
+    { ...good, proofs: undefined },
+  ]
+  for (const bad of malformed) {
+    const body = [{ chain: { id: 10 }, rewards: [good, bad] }]
+    await withServer(createProxyHandler({ env: {}, fetch: async () => new Response(JSON.stringify(body), { status: 200 }) }), async (base) => {
+      const resp = await fetch(`${base}/api/merkl-rewards?chainid=10&address=${ADDR_C}`)
+      assert.equal(resp.status, 502)
+    })
+  }
+
+  const failures = [
+    async () => new Response('boom', { status: 500 }),
+    async () => new Response('{"error":"x"}', { status: 200 }),
+    async () => new Response('not json', { status: 200 }),
+    async () => { throw new Error('https://api.merkl.xyz secret') },
+  ]
+  for (const fakeFetch of failures) {
+    await withServer(createProxyHandler({ env: {}, fetch: fakeFetch }), async (base) => {
+      const resp = await fetch(`${base}/api/merkl-rewards?chainid=10&address=${ADDR_C}`)
+      assert.equal(resp.status, 502)
+      assert.ok(!(await resp.text()).includes('merkl.xyz'))
+    })
+  }
+})
+
+test('proxy /api/merkl-rewards rejects bad params with 400 before calling upstream', async () => {
+  let called = 0
+  const fakeFetch = async () => { called++; return new Response('[]', { status: 200 }) }
+  await withServer(createProxyHandler({ env: {}, fetch: fakeFetch }), async (base) => {
+    for (const qs of [
+      `address=${ADDR_C}`,
+      `chainid=10`,
+      `chainid=0x0a&address=${ADDR_C}`,
+      `chainid=-1&address=${ADDR_C}`,
+      `chainid=10abc&address=${ADDR_C}`,
+      `chainid=999999&address=${ADDR_C}`,
+      `chainid=10&address=0x12`,
+      `chainid=10&address=${ADDR_C}/../x`,
+    ]) {
+      const resp = await fetch(`${base}/api/merkl-rewards?${qs}`)
+      assert.equal(resp.status, 400, qs)
+    }
+  })
+  assert.equal(called, 0)
+})
+
 test('quoteSwap rejects 100%-loss swap when amountOutUsd is 0 and tolerates malformed hops', async () => {
   const prevFetch = globalThis.fetch
   const prevWindow = globalThis.window
@@ -300,6 +401,7 @@ test('planZapIn handles exact lower tick boundary and never requests quote(0n)',
 
   // Pool-impact bisection converging to 0n must skip instead of quoting 0n or falling back.
   const quoterCtx = makeCtx({
+    profile: { quoter: ADDR_B },
     client: {
       simulateContract: async () => ({ result: [1000n, getSqrtRatioAtTick(60)] }),
     },
@@ -753,9 +855,10 @@ test('planHarvest keeps zero-output dust claims unswapped instead of failing har
         staking: ADDR_C,
         tokenId: 1n,
         holder: Promise.resolve(ADDR_C),
-        extraData: '0x',
+        profile: {},
+        rewardTokens: [],
       },
-      [100000000n, 0n],
+      [{ token: ADDR_A, amount: 100000000n }],
       ADDR_B,
       50
     )
@@ -766,4 +869,59 @@ test('planHarvest keeps zero-output dust claims unswapped instead of failing har
     globalThis.fetch = prevFetch
     globalThis.window = prevWindow
   }
+})
+
+test('isNftStrategyWhitelisted reads the SickleRegistry once per chain and fails open', async () => {
+  const calls = []
+  const provider = result => ({
+    request: async ({ method, params }) => {
+      if (method !== 'eth_call') throw new Error(`unexpected ${method}`)
+      calls.push(params[0])
+      if (result instanceof Error) throw result
+      return result
+    },
+  })
+  const yes = '0x' + '0'.repeat(63) + '1'
+  const no = '0x' + '0'.repeat(64)
+  const arb = SICKLE_CHAINS[42161]
+
+  clearWhitelistCache()
+  assert.equal(await isNftStrategyWhitelisted(42161, provider(yes)), true)
+  assert.equal(calls[0].to, arb.sickleRegistry)
+  assert.ok(calls[0].data.endsWith(arb.nftStrategy.slice(2)))
+  // cached: a provider that now says "no" is not asked
+  assert.equal(await isNftStrategyWhitelisted('0xa4b1', provider(no)), true)
+  assert.equal(calls.length, 1)
+
+  clearWhitelistCache()
+  assert.equal(await isNftStrategyWhitelisted(42161, provider(no)), false)
+
+  // an RPC failure counts as whitelisted and is not cached
+  clearWhitelistCache()
+  assert.equal(await isNftStrategyWhitelisted(42161, provider(new Error('rpc down'))), true)
+  assert.equal(await isNftStrategyWhitelisted(42161, provider(no)), false)
+
+  // unknown chain: nothing to check
+  assert.equal(await isNftStrategyWhitelisted(999999, provider(no)), true)
+  clearWhitelistCache()
+})
+
+test('nftWithdrawalMinimum and planRemoval mirror the quote API (applySlippage, default 0.5%, scaled retries)', () => {
+  assert.equal(nftWithdrawalMinimum(1_000_000n, 50), 995_000n)
+  assert.equal(nftWithdrawalMinimum(1_000_000n, 30), 997_000n)
+  assert.equal(nftWithdrawalMinimum(0n, 50), 0n)
+
+  // No slippage of its own (exit to underlying, rebalance, move): the default 0.5% on each token
+  const plain = planRemoval([2_000_000n, 0n])
+  assert.deepEqual(plain.minimums, [1_990_000n, 0n])
+  assert.deepEqual(plain.residuals, [10_000n, 0n])
+
+  // An out-of-range position gets a minimum too (nothing is spent at the exact amount any more)
+  assert.equal(planRemoval([0n, 777n], { slippageBps: 100 }).minimums[1], 769n)
+
+  // A retry scales the amounts first, then applies the slippage; the residual is taken from the unscaled amount
+  const retry = planRemoval([1_000_000n, 500_000n], { slippageBps: 50, swapInputScaleBps: 9700 })
+  assert.deepEqual(retry.minimums, [965_150n, 482_575n])
+  assert.deepEqual(retry.residuals, [34_850n, 17_425n])
+  assert.equal(planRemoval([1_000_000n, 500_000n], { slippageBps: 50, swapInputScaleBps: 9000 }).minimums[0], 895_500n)
 })
