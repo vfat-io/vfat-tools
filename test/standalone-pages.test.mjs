@@ -8,6 +8,7 @@ import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import { ethers } from 'ethers'
 import { formatEstimatedAmount } from '../src/js/estimated_amount.mjs'
+import * as fablesRanges from '../src/js/fables_ranges.mjs'
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
@@ -473,7 +474,7 @@ for (const [file, pageName, adopt = 'adopt'] of walletPages) {
       document,
       window: { location: { pathname: '/base/aero/', search: '' } },
       getSickleChain: () => null,
-      require: id => id === './robinhood_ramses_registry.js' ? require('../src/js/robinhood_ramses_registry.js') : require(id),
+      require: id => id === './fables_ranges.mjs' ? fablesRanges : id.startsWith('./') ? require('../src/js/' + id.slice(2)) : require(id),
       ...require('../src/js/giga_cl.js')
     }, { filename: `src/js/${file}.js` })
 

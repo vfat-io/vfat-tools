@@ -1,5 +1,7 @@
 const { ethers } = require('ethers')
 import createErc20Sweep from './sickle_erc20_sweep'
+import * as fables from './fables_ranges.mjs'
+const fablesRangeCheckpoint = require('./robinhood_fables_ranges.js')
 
 ;(function () {
   'use strict'
@@ -30,7 +32,9 @@ import createErc20Sweep from './sickle_erc20_sweep'
     address: '0x58daec3116aae6D93017bAAea7749052E8a04fA7',
     logStart: 9000
   }
-  const fablesLogStart = 44000000
+  // Shared with the Fables page, which keeps the same checkpoint for this origin.
+  const fablesRangeCacheKey = 'robinhood-fables-ranges-v1'
+  const fablesRangeSearchBudget = 40000
   // Backward log scans start with a small chunk near the head, where recent
   // positions are, and double up to logBlockSpan while chunks succeed.
   const firstLogBlockSpan = 1000000
@@ -40,7 +44,6 @@ import createErc20Sweep from './sickle_erc20_sweep'
   const maxPositions = 512
   const multicallBatchSize = 100
   const transfer721Topic = ethers.utils.id('Transfer(address,address,uint256)')
-  const transfer6909Topic = ethers.utils.id('Transfer(address,address,address,uint256,uint256)')
   const zeroAddress = ethers.constants.AddressZero
   const maxUint128 = ethers.BigNumber.from(2).pow(128).sub(1)
   const factoryInterface = new ethers.utils.Interface(['function sickles(address) view returns(address)'])
@@ -53,6 +56,8 @@ import createErc20Sweep from './sickle_erc20_sweep'
     'function activePools() view returns(tuple(tuple(address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key,bytes32 id,bool active)[])'
   ])
   const fablesLedgerInterface = new ethers.utils.Interface([
+    'function poolManager() view returns(address)',
+    'function rangeKey(uint256) view returns(tuple(address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key,int24 tickLower,int24 tickUpper,bool exists)',
     'function balanceOf(address,uint256) view returns(uint256)',
     'function userPosition(uint256,address) view returns(tuple(uint128 staked,uint128 owed0,uint128 owed1,uint256 checkpoint0X128,uint256 checkpoint1X128,uint256 stakedCheckpoint0X128,uint256 stakedCheckpoint1X128,uint256 forgone0,uint256 forgone1))'
   ])
@@ -60,6 +65,7 @@ import createErc20Sweep from './sickle_erc20_sweep'
   const erc6909StrategyInterface = new ethers.utils.Interface([
     'function exit(((address stakingContract,uint256 poolIndex) farm,address nft,uint256 tokenId) position,((address[] rewardTokens,uint128 amount0Max,uint128 amount1Max,bytes extraData) harvest,(address tokenApproval,address router,uint256 amountIn,uint256 desiredAmountOut,uint256 minAmountOut,address tokenIn,address tokenOut,bytes extraData)[] swaps,address[] outputTokens,address[] sweepTokens) harvestParams,(((address nft,uint256 tokenId,uint128 liquidity,uint256 amount0Min,uint256 amount1Min,uint128 amount0Max,uint128 amount1Max,bytes extraData) removeLiquidityParams,(address tokenApproval,address router,uint256 amountIn,uint256 desiredAmountOut,uint256 minAmountOut,address tokenIn,address tokenOut,bytes extraData)[] swaps) zap,address[] tokensOut,bytes extraData) withdrawParams,address[] sweepTokens)'
   ])
+  const fablesManagerInterface = new ethers.utils.Interface(fables.managerAbi)
   const multicallAbi = ['function aggregate3((address target,bool allowFailure,bytes callData)[] calls) view returns((bool success,bytes returnData)[] returnData)']
   const multicallInterface = new ethers.utils.Interface(multicallAbi)
   const state = {
@@ -224,6 +230,7 @@ import createErc20Sweep from './sickle_erc20_sweep'
       return scan.label + ': done' + (scan.gaps ? ', ' + scan.gaps + ' block range' + (scan.gaps === 1 ? '' : 's') + ' unreadable; refresh to retry' : '')
     }
     if (scan.stopped) return scan.label + ': stopped at block ' + (scan.cursor === null ? 'head' : scan.cursor.toLocaleString('en-US')) + '; refresh to retry'
+    if (scan.text) return scan.label + ': ' + scan.text
     if (scan.cursor === null) return scan.label + ': reading from the latest block…'
     return scan.label + ': scanned back to block ' + scan.cursor.toLocaleString('en-US') + ' of ' + start + '…'
   }
@@ -270,6 +277,8 @@ import createErc20Sweep from './sickle_erc20_sweep'
   }
   function retryableRpcError (error) {
     if (!error) return false
+    // A span or result-count refusal is answered by reading less, not by asking again.
+    if (fables.isLogLimit(error)) return false
     const status = error.status || (error.response && error.response.status)
     if (error.code === 429 || status === 429) return true
     if (status >= 400 && status < 500) return false
@@ -515,6 +524,8 @@ import createErc20Sweep from './sickle_erc20_sweep'
     return fablesRegistryInterface.decodeFunctionResult('activePools', response)[0].map(function (pool) {
       const key = pool.key || pool[0]
       return {
+        id: String(pool.id || pool[1]).toLowerCase(),
+        tickSpacing: Number(key.tickSpacing === undefined ? key[3] : key.tickSpacing),
         hook: ethers.utils.getAddress(key.hooks || key[4]),
         token0: ethers.utils.getAddress(key.currency0 || key[0]),
         token1: ethers.utils.getAddress(key.currency1 || key[1]),
@@ -522,31 +533,40 @@ import createErc20Sweep from './sickle_erc20_sweep'
       }
     }).filter(function (pool) { return pool.active })
   }
-  async function validateFables (generation, candidates, poolsByHook) {
-    const calls = []
-    candidates.forEach(function (candidate) {
-      calls.push({ target: candidate.hook, data: fablesLedgerInterface.encodeFunctionData('balanceOf', [state.sickle, candidate.id]) })
-      calls.push({ target: candidate.hook, data: fablesLedgerInterface.encodeFunctionData('userPosition', [candidate.id, state.sickle]) })
-    })
-    const results = await aggregate(calls)
+  // Two passes: the Sickle's balance in every live range, then the staking
+  // state of the ranges it holds.
+  async function validateFables (generation, candidates, poolsById) {
+    const balances = await aggregate(candidates.map(function (candidate) {
+      return { target: candidate.hook, data: fablesLedgerInterface.encodeFunctionData('balanceOf', [state.sickle, candidate.id]) }
+    }))
     if (!discoveryCurrent(generation)) return
+    let unread = 0
+    const held = []
     candidates.forEach(function (candidate, index) {
-      const balanceResult = results[index * 2]
-      const userResult = results[index * 2 + 1]
-      if (!balanceResult || !balanceResult.success) return
-      const shares = fablesLedgerInterface.decodeFunctionResult('balanceOf', balanceResult.returnData)[0]
-      if (shares.isZero()) return
+      const result = balances[index]
+      if (!result || !result.success) { unread += 1; return }
+      const shares = fablesLedgerInterface.decodeFunctionResult('balanceOf', result.returnData)[0]
+      if (!shares.isZero()) held.push({ candidate, shares })
+    })
+    if (unread) warn(unread + ' Fables range balance' + (unread === 1 ? '' : 's') + ' could not be read.')
+    const users = await aggregate(held.map(function (entry) {
+      return { target: entry.candidate.hook, data: fablesLedgerInterface.encodeFunctionData('userPosition', [entry.candidate.id, state.sickle]) }
+    }))
+    if (!discoveryCurrent(generation)) return
+    held.forEach(function (entry, index) {
+      const candidate = entry.candidate
+      const userResult = users[index]
       if (!userResult || !userResult.success) {
         warn('A Fables staking read failed; its exit was hidden.')
         return
       }
       if (state.fablesPositions.some(function (position) { return sameAddress(position.hook, candidate.hook) && position.id === candidate.id })) return
       const user = fablesLedgerInterface.decodeFunctionResult('userPosition', userResult.returnData)[0]
-      const pool = poolsByHook.get(candidate.hook.toLowerCase())
+      const pool = poolsById.get(candidate.poolId)
       state.fablesPositions.push({
         hook: candidate.hook,
         id: candidate.id,
-        shares: shares.toString(),
+        shares: entry.shares.toString(),
         staked: (user.staked || user[0]).toString(),
         token0: pool.token0,
         token1: pool.token1
@@ -554,33 +574,82 @@ import createErc20Sweep from './sickle_erc20_sweep'
     })
     renderApp()
   }
+  function fablesRangeIo (manager) {
+    return {
+      getLogs: function (filter) {
+        return retryRpc(function () {
+          return state.rpc.send('eth_getLogs', [{ address: filter.address, topics: filter.topics, fromBlock: ethers.utils.hexValue(filter.fromBlock), toBlock: ethers.utils.hexValue(filter.toBlock) }])
+        }, 0)
+      },
+      extsload: async function (slots, blockHash) {
+        const data = fablesManagerInterface.encodeFunctionData('extsload', [slots])
+        const response = await retryRpc(function () { return state.rpc.send('eth_call', [{ to: manager, data }, blockHash ? { blockHash } : 'latest']) }, 0)
+        return fablesManagerInterface.decodeFunctionResult('extsload', response)[0]
+      },
+      blockHash: async function (number) {
+        const block = await retryRpc(function () { return state.rpc.send('eth_getBlockByNumber', [ethers.utils.hexValue(number), false]) }, 0)
+        return block ? block.hash : null
+      },
+      rangeKeys: async function (hook, ids) {
+        const results = await aggregate(ids.map(function (id) { return { target: hook, data: fablesLedgerInterface.encodeFunctionData('rangeKey', [id]) } }))
+        return results.map(function (result) { return result && result.success ? fablesLedgerInterface.decodeFunctionResult('rangeKey', result.returnData) : null })
+      }
+    }
+  }
+  // Every live Fables range, from the shared range checkpoint and Deposited
+  // logs since it (see fables_ranges.mjs), then the Sickle's balance in each.
   async function readFablesPositions (generation) {
     const pools = await fablesPools()
     if (!discoveryCurrent(generation) || !pools.length) return
-    const poolsByHook = new Map(pools.map(function (pool) { return [pool.hook.toLowerCase(), pool] }))
-    await scanTransfers({
-      generation,
-      label: 'Fables history',
-      // ERC-6909 Transfer(caller, sender indexed, receiver indexed, id indexed,
-      // amount): every share the Sickle holds arrived with the Sickle as the
-      // receiver topic, so the node filters on it. v3: earlier versions stored
-      // a forward-scan toBlock, and v1 filtered on the sender topic.
-      cacheKey: 'robinhood-sickle-fables-v3:' + state.sickle.toLowerCase(),
-      contracts: pools.map(function (pool) { return pool.hook }),
-      topic: transfer6909Topic,
-      startBlock: fablesLogStart,
-      normalizeCached: function (item) {
-        if (!item || !ethers.utils.isAddress(item.hook) || !/^\d+$/.test(String(item.id))) return null
-        if (!poolsByHook.has(item.hook.toLowerCase())) return null
-        return { hook: ethers.utils.getAddress(item.hook), id: String(item.id) }
-      },
-      fromLog: function (log) {
-        if (!log.topics || !log.topics[3] || !poolsByHook.has(log.address.toLowerCase())) return null
-        return { hook: ethers.utils.getAddress(log.address), id: ethers.BigNumber.from(log.topics[3]).toString() }
-      },
-      itemKey: function (item) { return item.hook.toLowerCase() + ':' + item.id },
-      onCandidates: function (candidates) { return validateFables(generation, candidates, poolsByHook) }
-    })
+    const scan = { label: 'Fables ranges', startBlock: 0, cursor: null, done: false, stopped: false, gaps: 0, text: 'reading…' }
+    state.scans.push(scan)
+    renderScans()
+    try {
+      const latest = await retryRpc(function () { return state.rpc.send('eth_getBlockByNumber', ['latest', false]) }, 0)
+      if (!latest || !latest.hash) throw new Error('Latest block unavailable.')
+      const head = { number: ethers.BigNumber.from(latest.number).toNumber(), hash: latest.hash }
+      const managerResult = (await aggregate([{ target: pools[0].hook, data: fablesLedgerInterface.encodeFunctionData('poolManager') }]))[0]
+      if (!managerResult || !managerResult.success) throw new Error('Fables pool manager unavailable.')
+      const manager = fablesLedgerInterface.decodeFunctionResult('poolManager', managerResult.returnData)[0]
+      if (!discoveryCurrent(generation)) return
+      let store = null
+      try { store = window.localStorage } catch (_) {}
+      const result = await fables.discoverRanges({
+        pools,
+        head,
+        checkpoints: [fablesRangeCheckpoint, store ? fables.cacheRead(store, fablesRangeCacheKey) : null],
+        io: fablesRangeIo(manager),
+        budget: fablesRangeSearchBudget,
+        onProgress: function (progress) {
+          if (!discoveryCurrent(generation)) return
+          scan.text = progress.stage === 'logs' ? 'hooks ' + progress.done + '/' + progress.total + '…' : 'reading ' + progress.total + ' ranges…'
+          renderScans()
+        }
+      })
+      if (!discoveryCurrent(generation)) return
+      if (result.checkpoint && store) fables.cacheWrite(store, fablesRangeCacheKey, result.checkpoint)
+      const poolsById = new Map(pools.map(function (pool) { return [pool.id, pool] }))
+      const candidates = []
+      let failed = 0
+      result.pools.forEach(function (entry, poolId) {
+        if (!entry.ok) { failed += 1; return }
+        const pool = poolsById.get(poolId)
+        entry.ranges.forEach(function (range) { candidates.push({ poolId, hook: pool.hook, id: ethers.BigNumber.from(range.id).toString() }) })
+      })
+      if (failed) warn(failed + ' Fables pool' + (failed === 1 ? '' : 's') + ' could not be read; refresh to retry.')
+      scan.text = 'checking ' + candidates.length + ' ranges…'
+      renderScans()
+      await validateFables(generation, candidates, poolsById)
+      if (!discoveryCurrent(generation)) return
+      scan.text = ''
+      scan.done = true
+    } catch (error) {
+      scan.text = ''
+      scan.stopped = true
+      throw error
+    } finally {
+      if (discoveryCurrent(generation)) renderScans()
+    }
   }
 
   // Runs the log-based discoveries side by side in the background. A failure
